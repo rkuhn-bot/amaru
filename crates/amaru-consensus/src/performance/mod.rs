@@ -73,7 +73,7 @@
 //! | `select_outbound` | peer selection | peer selection | C8 | worker copies inputs; caller samples |
 //! | `rank_peers_for_churn` | peer selection | peer selection | C8 | worker copies scores; caller ranks |
 //! | `set_ledger_candidates` | peer selection | outbound pools | C8 | recorded immediately |
-//! | `note_dial` | peer selection | malus half-life | C8 | recorded immediately |
+//! | `note_dial` | peer selection | retention | C8 | activity only; source and score come from the resolutions table |
 //! | `is_static_peer` | peer selection | churn | C8 | on demand |
 //! | `source_counts` | peer selection | peer selection | C8 | on demand |
 //! | `evict_records` | peer selection | retention | C8 | recorded immediately, every five minutes; at most 256 entries; does not bump generation |
@@ -111,6 +111,7 @@ use std::{
 use adoption::SyncAdoptionPace;
 use amaru_kernel::PeerCandidate;
 use amaru_observability::{error, warn};
+use amaru_ouroboros::{PeerResolutions, ResolutionsWriter};
 pub use block_delay::BlockDelayWindow;
 pub use effects::*;
 pub use header::{ForkSwitchOutcome, HeaderLifecycleOutcome, HeaderPerformance, HeaderTelemetry};
@@ -296,6 +297,10 @@ pub struct Performance {
     worker: Arc<WorkerGuard>,
     /// Open header spans. The worker never touches this map.
     pub(crate) spans: Arc<Mutex<HeaderSpanBook>>,
+    /// Read side the worker scores from. Installed with the writer when this worker owns the table.
+    resolutions: PeerResolutions,
+    /// How [`install_peer_resolutions`](crate::performance::install_peer_resolutions) attaches the table.
+    resolutions_install: Arc<Mutex<ResolutionsInstall>>,
 }
 
 impl Clone for Performance {
@@ -306,8 +311,31 @@ impl Clone for Performance {
             last_queue_warn: Arc::clone(&self.last_queue_warn),
             worker: Arc::clone(&self.worker),
             spans: Arc::clone(&self.spans),
+            resolutions: self.resolutions.clone(),
+            resolutions_install: Arc::clone(&self.resolutions_install),
         }
     }
+}
+
+/// Whether this worker shares its resolutions table with the resolve effect.
+enum ResolutionsInstall {
+    /// The worker reads the resolutions handle stored on [`Performance`]. Hand the writer over once.
+    Shared(ResolutionsWriter),
+    /// This worker has no shared table. A private one may be installed, and replaced later.
+    #[cfg(test)]
+    Private,
+    /// The shared table is already installed. A later call must not replace it.
+    Installed,
+}
+
+pub(super) enum ResolutionsClaim {
+    Shared {
+        writer: ResolutionsWriter,
+        reader: PeerResolutions,
+    },
+    #[cfg(test)]
+    Private,
+    Installed,
 }
 
 impl fmt::Debug for Performance {
@@ -338,7 +366,8 @@ impl Performance {
     ///
     /// This is the **only** place static/snapshot/ledger pools and the peer-mix formula are set;
     /// there is no live reconfiguration effect. Pools are [`PeerCandidate`]s; Host/SRV names are
-    /// resolved on demand each time they are selected.
+    /// resolved on demand each time they are selected. The worker scores a name from the
+    /// resolutions table installed with this handle.
     pub fn with_peer_sources(
         static_peers: std::collections::BTreeSet<PeerCandidate>,
         snapshot_candidates: std::collections::BTreeSet<PeerCandidate>,
@@ -348,17 +377,13 @@ impl Performance {
     ) -> Self {
         let (tx, rx) = unbounded_channel::<Job>();
         let pending = Arc::new(AtomicUsize::new(0));
-        let initial_peers =
+        let (writer, resolutions) = PeerResolutions::new();
+        let mut initial_peers =
             PeerPerformance::with_sources(static_peers, snapshot_candidates, ledger_candidates, peer_mix);
+        initial_peers.bind_resolutions(resolutions.clone());
         let join = spawn_worker(rx, Arc::clone(&pending), initial_peers, block_delays, Probe::none());
 
-        Self {
-            tx,
-            pending,
-            last_queue_warn: Arc::new(Mutex::new(None)),
-            worker: Arc::new(WorkerGuard { join: Mutex::new(Some(join)) }),
-            spans: Arc::new(Mutex::new(HeaderSpanBook::default())),
-        }
+        Self::from_parts(tx, pending, join, resolutions, ResolutionsInstall::Shared(writer))
     }
 
     /// Worker that waits on `release` before receiving, so a test can fill the queue first.
@@ -387,17 +412,45 @@ impl Performance {
             BlockDelayWindow::default(),
             Probe::hold(Arc::clone(&probe)),
         );
-        (
-            Self {
-                tx,
-                pending,
-                last_queue_warn: Arc::new(Mutex::new(None)),
-                worker: Arc::new(WorkerGuard { join: Mutex::new(Some(join)) }),
-                spans: Arc::new(Mutex::new(HeaderSpanBook::default())),
-            },
-            release_tx,
-            probe,
-        )
+        // `initial` may already hold a table, but this constructor does not have its writer.
+        let (_, resolutions) = PeerResolutions::new();
+        (Self::from_parts(tx, pending, join, resolutions, ResolutionsInstall::Private), release_tx, probe)
+    }
+
+    fn from_parts(
+        tx: UnboundedSender<Job>,
+        pending: Arc<AtomicUsize>,
+        join: JoinHandle<()>,
+        resolutions: PeerResolutions,
+        resolutions_install: ResolutionsInstall,
+    ) -> Self {
+        Self {
+            tx,
+            pending,
+            last_queue_warn: Arc::new(Mutex::new(None)),
+            worker: Arc::new(WorkerGuard { join: Mutex::new(Some(join)) }),
+            spans: Arc::new(Mutex::new(HeaderSpanBook::default())),
+            resolutions,
+            resolutions_install: Arc::new(Mutex::new(resolutions_install)),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn peer_resolutions(&self) -> PeerResolutions {
+        self.resolutions.clone()
+    }
+
+    pub(super) fn claim_resolutions(&self) -> ResolutionsClaim {
+        let mut slot = self.resolutions_install.lock();
+        match std::mem::replace(&mut *slot, ResolutionsInstall::Installed) {
+            ResolutionsInstall::Shared(writer) => ResolutionsClaim::Shared { writer, reader: self.resolutions.clone() },
+            #[cfg(test)]
+            ResolutionsInstall::Private => {
+                *slot = ResolutionsInstall::Private;
+                ResolutionsClaim::Private
+            }
+            ResolutionsInstall::Installed => ResolutionsClaim::Installed,
+        }
     }
 
     /// Retain a worker join callback without keeping its request channel open.

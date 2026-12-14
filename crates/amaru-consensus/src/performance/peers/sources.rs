@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Outbound candidate pools (static, shared, snapshot, ledger) and dial-origin memory.
+//! Outbound candidate pools (static, shared, snapshot, ledger) and the source of a resolved address.
 
 use std::{collections::BTreeSet, net::SocketAddr, time::Duration};
 
@@ -110,34 +110,27 @@ impl PeerPerformance {
         }
     }
 
-    /// Remember a dial so Host/SRV names keep their source half-life and later picks can score
-    /// against the last address, without replacing the candidate in its pool.
-    pub fn note_dial(&mut self, origin: PeerSource, candidate: &PeerCandidate, peer: &PeerCandidate, at: Instant) {
-        let resolved = super::row_peer(peer);
-        if let Some(previous) = self.last_peer.insert(candidate.clone(), resolved)
-            && previous != resolved
-        {
-            let previous_key = PeerCandidate::from(previous);
-            let empty = self.last_peer_by_peer.get_mut(&previous_key).is_some_and(|aliases| {
-                aliases.remove(candidate);
-                aliases.is_empty()
-            });
-            if empty {
-                self.last_peer_by_peer.remove(&previous_key);
-            }
-        }
-        self.last_peer_by_peer.entry(peer.clone()).or_default().insert(candidate.clone());
+    /// Record that `peer` was dialled.
+    ///
+    /// The name's source and score come from the resolutions table. This call only moves
+    /// activity, so the effect can keep its origin and candidate fields without storing them.
+    pub fn note_dial(&mut self, _origin: PeerSource, _candidate: &PeerCandidate, peer: &PeerCandidate, at: Instant) {
         self.note_activity(peer, at);
-        match self.peer_origin.get(peer) {
-            Some(existing) if *existing <= origin => {}
-            _ => {
-                self.peer_origin.insert(peer.clone(), origin);
-            }
-        }
     }
 
-    /// Canonical origin: static > shared > snapshot > ledger.
+    /// Canonical origin: static, then shared, then snapshot, then ledger.
+    ///
+    /// A socket that is not itself in a pool takes the best source among names whose latest
+    /// resolution lists it. Membership of the socket itself wins over those names.
     pub fn canonical_source(&self, peer: &PeerCandidate) -> Option<PeerSource> {
+        if let Some(source) = self.pool_source(peer) {
+            return Some(source);
+        }
+        let socket = peer.as_peer()?;
+        self.names_resolving_to(&socket).iter().filter_map(|name| self.pool_source(name)).min()
+    }
+
+    fn pool_source(&self, peer: &PeerCandidate) -> Option<PeerSource> {
         if self.static_peers.contains(peer) {
             Some(PeerSource::Static)
         } else if self.shared_peers.contains(peer) {
@@ -147,7 +140,7 @@ impl PeerPerformance {
         } else if self.ledger_candidates.contains(peer) {
             Some(PeerSource::Ledger)
         } else {
-            self.peer_origin.get(peer).copied()
+            None
         }
     }
 

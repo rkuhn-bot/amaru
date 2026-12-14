@@ -219,6 +219,11 @@ impl PeerPerformance {
             self.refresh_ban_stub(peer, now);
             return Decide::Keep;
         }
+        // A configured name keeps the score row of every address it currently lists.
+        // That does not extend a ban stub, and it does not pin the shared-pool entry.
+        if self.listed_by_protected_name(peer, protected_candidates) {
+            return Decide::Keep;
+        }
         if self.stub_active(peer, now) || (!stale && self.is_established_peer(peer)) {
             return Decide::Keep;
         }
@@ -259,7 +264,7 @@ impl PeerPerformance {
     }
 
     fn shared_useful_at(&self, candidate: &PeerCandidate, learned: Instant) -> Instant {
-        let Some(peer) = candidate.as_peer() else {
+        let Some(peer) = candidate.as_peer().or_else(|| self.latest_resolved_peer(candidate)) else {
             return learned;
         };
         match self.activity.get(&PeerCandidate::from(peer)).copied() {
@@ -275,9 +280,18 @@ impl PeerPerformance {
         protected_peers: &BTreeSet<PeerCandidate>,
         protected_candidates: &BTreeSet<PeerCandidate>,
     ) -> bool {
-        if live.contains(peer) || protected_peers.contains(peer) {
-            return true;
-        }
+        live.contains(peer) || protected_peers.contains(peer) || self.configured_or_listed(peer, protected_candidates)
+    }
+
+    /// A static, snapshot, or ledger name, or a name peer selection listed, currently resolves here.
+    fn listed_by_protected_name(&self, peer: &PeerCandidate, protected_candidates: &BTreeSet<PeerCandidate>) -> bool {
+        let Some(socket) = peer.as_peer() else {
+            return false;
+        };
+        self.names_resolving_to(&socket).iter().any(|name| self.configured_or_listed(name, protected_candidates))
+    }
+
+    fn configured_or_listed(&self, peer: &PeerCandidate, protected_candidates: &BTreeSet<PeerCandidate>) -> bool {
         protected_candidates.contains(peer)
             || self.static_peers.contains(peer)
             || self.snapshot_candidates.contains(peer)
@@ -297,7 +311,8 @@ impl PeerPerformance {
     }
 
     fn candidate_is_established(&self, candidate: &PeerCandidate) -> bool {
-        candidate.as_peer().is_some_and(|peer| self.is_established_peer(&PeerCandidate::from(peer)))
+        let peer = candidate.as_peer().or_else(|| self.latest_resolved_peer(candidate));
+        peer.is_some_and(|peer| self.is_established_peer(&PeerCandidate::from(peer)))
     }
 
     fn refresh_ban_stub(&mut self, peer: &PeerCandidate, now: Instant) {
@@ -322,14 +337,7 @@ impl PeerPerformance {
         self.last_shared_at.remove(peer);
         self.uninteresting.remove(peer);
         self.idle_closes.remove(peer);
-        self.peer_origin.remove(peer);
-        if let Some(candidates) = self.last_peer_by_peer.remove(peer) {
-            for candidate in candidates {
-                if self.last_peer.get(&candidate).is_some_and(|resolved| &PeerCandidate::from(*resolved) == peer) {
-                    self.last_peer.remove(&candidate);
-                }
-            }
-        }
+        // The resolutions table is not owned here, so a name keeps its latest address.
         if let Some(at) = self.activity.remove(peer) {
             self.activity_order.remove(&(at, peer.clone()));
         }
@@ -436,7 +444,8 @@ mod tests {
 
     use amaru_kernel::{BlockHeight, HeaderHash, Peer, PeerCandidate, Point, Slot};
     use amaru_ouroboros::{
-        ConnectionDirection, ConnectionId, ConnectionRecord, MiniProtocolUse, ObservedAt, RemoteInitiators,
+        ConnectionDirection, ConnectionId, ConnectionRecord, MiniProtocolUse, ObservedAt, PeerResolutions,
+        RemoteInitiators,
     };
     use amaru_pure_stage::Instant;
 
@@ -507,6 +516,52 @@ mod tests {
         assert!(peers.direct_claimants(&hash(1)).is_empty());
         assert_eq!(peers.peer_record_count(), 0);
         assert_eq!(peers.generation(), generation);
+    }
+
+    #[test]
+    fn a_static_name_protects_its_latest_address() {
+        let address = Peer::for_test(9);
+        let moved = Peer::for_test(11);
+        let name = PeerCandidate::host("relay.example".parse().unwrap(), 3001);
+        let (writer, reader) = PeerResolutions::new();
+        writer.record(name.clone(), vec![(0, address)]);
+        let mut peers = PeerPerformance::with_sources(
+            BTreeSet::from([name.clone()]),
+            BTreeSet::new(),
+            BTreeSet::new(),
+            PeerMix::default(),
+        );
+        peers.bind_resolutions(reader);
+        peers.testing_insert_idle_peer(address, t(1_000));
+        let (protected_peers, protected_candidates) = empty();
+        let due = t(1_000) + PEER_RECORD_RETENTION;
+
+        let kept = peers.evict_batch(due, &protected_peers, &protected_candidates);
+        assert_eq!(kept.removed_records, 0);
+        assert_eq!(peers.peer_record_count(), 1);
+
+        writer.record(name, vec![(0, moved)]);
+        let gone = peers.evict_batch(due, &protected_peers, &protected_candidates);
+        assert_eq!(gone.removed_records, 1);
+        assert_eq!(peers.peer_record_count(), 0);
+    }
+
+    #[test]
+    fn a_shared_address_listed_by_a_static_name_can_still_age_out() {
+        let address = Peer::for_test(9);
+        let name = PeerCandidate::host("relay.example".parse().unwrap(), 3001);
+        let (writer, reader) = PeerResolutions::new();
+        writer.record(name.clone(), vec![(0, address)]);
+        let mut peers =
+            PeerPerformance::with_sources(BTreeSet::from([name]), BTreeSet::new(), BTreeSet::new(), PeerMix::default());
+        peers.bind_resolutions(reader);
+        peers.testing_insert_shared(addr(9), t(1_000));
+        let (protected_peers, protected_candidates) = empty();
+        let due = t(1_000) + PEER_RECORD_RETENTION;
+
+        let gone = peers.evict_batch(due, &protected_peers, &protected_candidates);
+        assert_eq!(gone.removed_shared, 1);
+        assert!(!peers.shared_contains(&PeerCandidate::from(address)));
     }
 
     #[test]
