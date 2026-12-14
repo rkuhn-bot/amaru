@@ -98,9 +98,9 @@ pub struct OutboundCandidateInput {
 /// How a candidate's outbound weight is derived. Mirrors the three branches of the worker lookup.
 #[derive(Clone, Debug, PartialEq)]
 pub enum OutboundScoreInput {
-    /// Host or SRV name with no resolved address yet.
+    /// Host or SRV name with no successful resolution yet.
     Unresolved,
-    /// Resolved address that has no performance row.
+    /// First address of the latest resolution, with no performance row.
     NoRow,
     /// Resolved address with a performance row.
     Observed {
@@ -208,13 +208,8 @@ impl PeerPerformance {
     }
 
     fn score_input(&self, candidate: &PeerCandidate) -> OutboundScoreInput {
-        let key = if candidate.as_peer().is_some() {
-            candidate.clone()
-        } else {
-            match self.last_peer.get(candidate).copied() {
-                Some(peer) => PeerCandidate::from(peer),
-                None => return OutboundScoreInput::Unresolved,
-            }
+        let Some(key) = self.score_key(candidate) else {
+            return OutboundScoreInput::Unresolved;
         };
         let Some(state) = self.peers.get(&key) else {
             return OutboundScoreInput::NoRow;
@@ -230,6 +225,14 @@ impl PeerPerformance {
             half_life: self.half_life_for(&key),
             never_connected,
         }
+    }
+
+    /// A socket scores its own row. A name scores the first address of its latest resolution.
+    fn score_key(&self, candidate: &PeerCandidate) -> Option<PeerCandidate> {
+        if candidate.as_peer().is_some() {
+            return Some(candidate.clone());
+        }
+        self.latest_resolved_peer(candidate).map(PeerCandidate::from)
     }
 }
 
