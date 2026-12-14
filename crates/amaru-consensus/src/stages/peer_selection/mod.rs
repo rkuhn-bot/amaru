@@ -44,8 +44,8 @@ pub use crate::performance::{PeerMix, PeerMixParseError};
 use crate::{
     effects::{GenerateRandomSeed, Ledger, LedgerOps, ResolvePeerCandidate, ResolvePeerCandidateResult},
     performance::{
-        ChurnRank, DialOutcome, PeerView, Performance, SelectOutboundParams, SelectUsing, UninterestingMark,
-        ViewConnection,
+        ChurnRank, DialOutcome, PeerView, Performance, QueryAlternativesEffect, QueryCandidateNamesEffect,
+        SelectOutboundParams, SelectUsing, UninterestingMark, ViewConnection,
     },
 };
 
@@ -97,7 +97,7 @@ fn observed_instant(at: ObservedAt) -> Instant {
 
 /// Socket stored in a view row. Rows are [`PeerCandidate::Socket`] values.
 fn viewed_peer(candidate: &PeerCandidate) -> Peer {
-    candidate.as_peer().unwrap_or_else(|| unreachable!("view row is a socket"))
+    crate::performance::literal_socket(candidate).unwrap_or_else(|| unreachable!("view row is a socket"))
 }
 
 /// How many manager commands one round may send.
@@ -200,7 +200,7 @@ pub struct PeerSelection {
     outbound_peers: BTreeMap<Peer, OutboundIntent>,
     /// Host/SRV candidates with an in-flight [`ResolvePeerCandidate`] (not yet dialled).
     pending_resolve: BTreeSet<PeerCandidate>,
-    /// Host/SRV candidates currently bound to an outbound [`Peer`] (re-resolved after unbind).
+    /// Host/SRV candidates bound to the socket of a live dial.
     bound: BTreeMap<PeerCandidate, Peer>,
     /// Failed Host/SRV lookups that must not be re-selected until the stored instant.
     resolve_backoff: BTreeMap<PeerCandidate, Instant>,
@@ -224,8 +224,6 @@ pub struct PeerSelection {
     next_evict_at: Option<Instant>,
     /// Configured `--peer` addresses. They are dialled outside [`Self::target_upstream_peers`].
     static_candidates: BTreeSet<PeerCandidate>,
-    /// Current socket of each configured hostname. A later lookup replaces the previous socket.
-    resolved_static: BTreeMap<PeerCandidate, Peer>,
 }
 
 impl PartialEq for PeerSelection {
@@ -250,7 +248,6 @@ impl PartialEq for PeerSelection {
             && self.next_sweep_at == other.next_sweep_at
             && self.next_evict_at == other.next_evict_at
             && self.static_candidates == other.static_candidates
-            && self.resolved_static == other.resolved_static
     }
 }
 
@@ -318,7 +315,6 @@ impl PeerSelection {
             next_sweep_at: None,
             next_evict_at: None,
             static_candidates: BTreeSet::new(),
-            resolved_static: BTreeMap::new(),
         }
     }
 
@@ -396,7 +392,7 @@ impl PeerSelection {
             return false;
         }
         eff.external(Performance::note_dial(origin, candidate.clone(), PeerCandidate::from(peer), now)).await;
-        if candidate.needs_resolution() {
+        if self.resolves_by_name(&candidate, eff).await {
             self.bound.insert(candidate, peer);
         }
         info!(protocols::peer_selection::peer::ADDED, peer, was_banned = false);
@@ -435,11 +431,12 @@ impl PeerSelection {
         ban.max(hold)
     }
 
-    /// Drop hold-off for this peer, the name it was dialled under, and any bound alias.
-    fn clear_dial_holdoff(&mut self, peer: Peer, dialing: &PeerCandidate) {
+    /// Drop hold-off for this peer, the name it was dialled under, and any alias.
+    async fn clear_dial_holdoff(&mut self, peer: Peer, dialing: &PeerCandidate, eff: &Effects<PeerSelectionMsg>) {
+        let names = self.related_candidates(peer, eff).await;
         self.dial_holdoff.remove(&PeerCandidate::from(peer));
         self.dial_holdoff.remove(dialing);
-        for candidate in self.related_candidates(peer) {
+        for candidate in names {
             self.dial_holdoff.remove(&candidate);
         }
     }
@@ -472,64 +469,85 @@ impl PeerSelection {
         )
     }
 
-    /// Two seconds before the next dial of a configured peer, including names still bound to it.
+    /// Two seconds before the next dial of a configured peer, including names that resolve to it.
     ///
     /// Call this before [`Self::unbind_peer`]. `ensure_static_peers` runs in the same round.
-    fn hold_static_close(&mut self, peer: Peer, now: Instant) {
-        if !self.is_static_peer(&peer) {
+    async fn hold_static_close(&mut self, peer: Peer, now: Instant, eff: &Effects<PeerSelectionMsg>) {
+        if !self.is_static_peer(&peer, eff).await {
             return;
         }
-        let names = self.related_candidates(peer);
+        let names = self.related_candidates(peer, eff).await;
         self.hold_dial_many(peer, names, now, DIAL_HOLDOFF);
     }
 
-    fn hold_uninteresting_close(&mut self, peer: Peer, now: Instant) {
-        if self.is_static_peer(&peer) {
-            self.hold_static_close(peer, now);
+    async fn hold_uninteresting_close(&mut self, peer: Peer, now: Instant, eff: &Effects<PeerSelectionMsg>) {
+        if self.is_static_peer(&peer, eff).await {
+            self.hold_static_close(peer, now, eff).await;
             return;
         }
-        let names = self.related_candidates(peer);
+        let names = self.related_candidates(peer, eff).await;
         self.hold_dial_many(peer, names, now, UNINTERESTING_RETRY);
     }
 
-    fn related_candidates(&self, peer: Peer) -> Vec<PeerCandidate> {
-        self.bound.iter().filter(|(_, bound)| **bound == peer).map(|(candidate, _)| candidate.clone()).collect()
+    /// Names bound to `peer`, plus names the resolutions table lists for it.
+    async fn related_candidates(&self, peer: Peer, eff: &Effects<PeerSelectionMsg>) -> Vec<PeerCandidate> {
+        let mut names: BTreeSet<PeerCandidate> =
+            self.bound.iter().filter(|(_, bound)| **bound == peer).map(|(candidate, _)| candidate.clone()).collect();
+        let snapshot = eff.external(QueryCandidateNamesEffect::new(peer)).await;
+        names.extend(snapshot.candidates);
+        names.into_iter().collect()
     }
 
-    fn using_occupancy(&self) -> usize {
-        self.pending_resolve.iter().filter(|candidate| !self.static_candidates.contains(*candidate)).count()
-            + self
-                .outbound_peers
-                .iter()
-                .filter(|(peer, state)| {
-                    if self.is_static_peer(peer) {
-                        return false;
-                    }
-                    match state {
-                        OutboundIntent::Dialing { .. } => true,
-                        OutboundIntent::Connected(bearer) => bearer.wanted == MiniProtocolUse::Diffusion,
-                    }
-                })
-                .count()
-            + self
-                .inbound_peers
-                .iter()
-                .filter(|(peer, bearer)| !self.is_static_peer(peer) && bearer.wanted == MiniProtocolUse::Diffusion)
-                .count()
+    async fn using_occupancy(&self, eff: &Effects<PeerSelectionMsg>) -> usize {
+        let pending =
+            self.pending_resolve.iter().filter(|candidate| !self.static_candidates.contains(*candidate)).count();
+        let outbound: Vec<(Peer, bool)> = self
+            .outbound_peers
+            .iter()
+            .map(|(peer, state)| {
+                let counts = match state {
+                    OutboundIntent::Dialing { .. } => true,
+                    OutboundIntent::Connected(bearer) => bearer.wanted == MiniProtocolUse::Diffusion,
+                };
+                (*peer, counts)
+            })
+            .collect();
+        let inbound: Vec<Peer> = self
+            .inbound_peers
+            .iter()
+            .filter(|(_, bearer)| bearer.wanted == MiniProtocolUse::Diffusion)
+            .map(|(peer, _)| *peer)
+            .collect();
+        let mut count = pending;
+        for (peer, counts) in outbound {
+            if counts && !self.is_static_peer(&peer, eff).await {
+                count += 1;
+            }
+        }
+        for peer in inbound {
+            if !self.is_static_peer(&peer, eff).await {
+                count += 1;
+            }
+        }
+        count
     }
 
-    fn using_peers(&self) -> Vec<Peer> {
-        self.outbound_peers
+    async fn using_peers(&self, eff: &Effects<PeerSelectionMsg>) -> Vec<Peer> {
+        let connected: Vec<Peer> = self
+            .outbound_peers
             .iter()
             .filter_map(|(peer, state)| match state {
-                OutboundIntent::Connected(bearer)
-                    if bearer.wanted == MiniProtocolUse::Diffusion && !self.is_static_peer(peer) =>
-                {
-                    Some(*peer)
-                }
+                OutboundIntent::Connected(bearer) if bearer.wanted == MiniProtocolUse::Diffusion => Some(*peer),
                 OutboundIntent::Dialing { .. } | OutboundIntent::Connected(_) => None,
             })
-            .collect()
+            .collect();
+        let mut peers = Vec::new();
+        for peer in connected {
+            if !self.is_static_peer(&peer, eff).await {
+                peers.push(peer);
+            }
+        }
+        peers
     }
 
     fn bearer_mut(&mut self, peer: Peer, conn_id: ConnectionId) -> Option<&mut DesiredBearer> {
@@ -588,7 +606,7 @@ impl PeerSelection {
         eff: &Effects<PeerSelectionMsg>,
         budget: &mut SendBudget,
     ) {
-        if self.using_occupancy() >= self.target_upstream_peers {
+        if self.using_occupancy(eff).await >= self.target_upstream_peers {
             return;
         }
         self.promote_to_diffusion(peer, conn_id, now, eff, budget).await;
@@ -629,7 +647,7 @@ impl PeerSelection {
     }
 
     async fn churn(&mut self, now: Instant, eff: &Effects<PeerSelectionMsg>, budget: &mut SendBudget) {
-        let using = self.using_peers();
+        let using = self.using_peers(eff).await;
         if using.is_empty() {
             return;
         }
@@ -655,24 +673,29 @@ impl PeerSelection {
         }
     }
 
-    fn promotable_duplex_inbounds(&self, now: Instant) -> Vec<(Peer, ConnectionId)> {
-        self.inbound_peers
+    async fn promotable_duplex_inbounds(
+        &self,
+        now: Instant,
+        eff: &Effects<PeerSelectionMsg>,
+    ) -> Vec<(Peer, ConnectionId)> {
+        let inbound: Vec<(Peer, ConnectionId, bool)> = self
+            .inbound_peers
             .iter()
-            .filter_map(|(peer, bearer)| {
-                if self.is_static_peer(peer) {
-                    return None;
-                }
-                if bearer.full_duplex
+            .map(|(peer, bearer)| {
+                let eligible = bearer.full_duplex
                     && bearer.wanted != MiniProtocolUse::Diffusion
                     && !self.demoted_until.get(peer).is_some_and(|until| *until > now)
-                    && !self.cooldowns.is_cooling(peer)
-                {
-                    Some((*peer, bearer.id))
-                } else {
-                    None
-                }
+                    && !self.cooldowns.is_cooling(peer);
+                (*peer, bearer.id, eligible)
             })
-            .collect()
+            .collect();
+        let mut found = Vec::new();
+        for (peer, conn_id, eligible) in inbound {
+            if eligible && !self.is_static_peer(&peer, eff).await {
+                found.push((peer, conn_id));
+            }
+        }
+        found
     }
 
     async fn promote_duplex_inbounds(
@@ -685,15 +708,15 @@ impl PeerSelection {
         if limit == 0 {
             return;
         }
-        let candidates = self.promotable_duplex_inbounds(now);
+        let candidates = self.promotable_duplex_inbounds(now, eff).await;
         let mut promoted = 0;
         for (peer, conn_id) in candidates {
-            if promoted >= limit || self.using_occupancy() >= self.target_upstream_peers {
+            if promoted >= limit || self.using_occupancy(eff).await >= self.target_upstream_peers {
                 break;
             }
-            let before = self.using_occupancy();
+            let before = self.using_occupancy(eff).await;
             self.try_promote(peer, conn_id, now, eff, budget).await;
-            if self.using_occupancy() > before {
+            if self.using_occupancy(eff).await > before {
                 promoted += 1;
             }
         }
@@ -708,23 +731,21 @@ impl PeerSelection {
         let candidates: Vec<(Peer, ConnectionId)> = self
             .outbound_peers
             .iter()
-            .filter_map(|(peer, state)| {
-                if self.is_static_peer(peer) {
-                    return None;
+            .filter_map(|(peer, state)| match state {
+                OutboundIntent::Connected(bearer)
+                    if bearer.wanted == MiniProtocolUse::Maintenance
+                        && !self.demoted_until.get(peer).is_some_and(|until| *until > now) =>
+                {
+                    Some((*peer, bearer.id))
                 }
-                match state {
-                    OutboundIntent::Connected(bearer)
-                        if bearer.wanted == MiniProtocolUse::Maintenance
-                            && !self.demoted_until.get(peer).is_some_and(|until| *until > now) =>
-                    {
-                        Some((*peer, bearer.id))
-                    }
-                    OutboundIntent::Dialing { .. } | OutboundIntent::Connected(_) => None,
-                }
+                OutboundIntent::Dialing { .. } | OutboundIntent::Connected(_) => None,
             })
             .collect();
         for (peer, conn_id) in candidates {
-            if self.using_occupancy() >= self.target_upstream_peers {
+            if self.is_static_peer(&peer, eff).await {
+                continue;
+            }
+            if self.using_occupancy(eff).await >= self.target_upstream_peers {
                 break;
             }
             self.try_promote(peer, conn_id, now, eff, budget).await;
@@ -733,14 +754,14 @@ impl PeerSelection {
 
     async fn regulate_peers(&mut self, now: Instant, eff: &Effects<PeerSelectionMsg>, budget: &mut SendBudget) {
         self.promote_eligible_maintenance(now, eff, budget).await;
-        let occupancy = self.using_occupancy();
+        let occupancy = self.using_occupancy(eff).await;
         if occupancy >= self.target_upstream_peers {
             self.dial_holdoff.retain(|_, until| *until > now);
             self.resolve_backoff.retain(|_, until| *until > now);
             return;
         }
         let open = self.target_upstream_peers - occupancy;
-        let eligible_inbound = self.promotable_duplex_inbounds(now).len();
+        let eligible_inbound = self.promotable_duplex_inbounds(now, eff).await.len();
 
         let seed: [u8; 32] = eff.external(GenerateRandomSeed).await;
         let mut excluded: BTreeSet<PeerCandidate> =
@@ -766,8 +787,12 @@ impl PeerSelection {
                 excluded.insert(PeerCandidate::from(*peer));
             }
         }
-        for peer in self.resolved_static.values() {
-            excluded.insert(PeerCandidate::from(*peer));
+        let static_candidates: Vec<PeerCandidate> = self.static_candidates.iter().cloned().collect();
+        for candidate in static_candidates {
+            let alternatives = eff.external(QueryAlternativesEffect::new(candidate)).await.alternatives;
+            if let Some((_, peer)) = alternatives.first() {
+                excluded.insert(PeerCandidate::from(*peer));
+            }
         }
         let SelectUsing { inbound, outbound } = eff
             .external(Performance::select_outbound(SelectOutboundParams {
@@ -780,27 +805,21 @@ impl PeerSelection {
             .await;
         self.promote_duplex_inbounds(now, inbound, eff, budget).await;
         for pick in outbound {
-            match pick.candidate.as_peer() {
-                Some(peer) => {
-                    if self.outbound_peers.contains_key(&peer) {
-                        continue;
-                    }
-                    if !self.start_dial(pick.candidate, pick.origin, peer, now, eff, budget).await {
-                        break;
-                    }
+            let alternatives = eff.external(QueryAlternativesEffect::new(pick.candidate.clone())).await.alternatives;
+            if let Some(peer) = static_peers::literal_resolution(&pick.candidate, &alternatives) {
+                if self.outbound_peers.contains_key(&peer) {
+                    continue;
                 }
-                None => {
-                    if !self.pending_resolve.insert(pick.candidate.clone()) {
-                        continue;
-                    }
-                    eff.detach(ResolvePeerCandidate::new(pick.candidate, pick.origin), PeerSelectionMsg::Resolved)
-                        .await;
+                if !self.start_dial(pick.candidate, pick.origin, peer, now, eff, budget).await {
+                    break;
                 }
+            } else if self.pending_resolve.insert(pick.candidate.clone()) {
+                eff.detach(ResolvePeerCandidate::new(pick.candidate, pick.origin), PeerSelectionMsg::Resolved).await;
             }
         }
     }
 
-    fn expire_lost_dials(&mut self, view: Option<&PeerView>, now: Instant) {
+    async fn expire_lost_dials(&mut self, view: Option<&PeerView>, now: Instant, eff: &Effects<PeerSelectionMsg>) {
         let lost_after = self.dial_lost_after();
         let peers: Vec<(Peer, Instant, PeerCandidate)> = self
             .outbound_peers
@@ -832,12 +851,13 @@ impl PeerSelection {
             // A duplex inbound already carries our initiators, so the dial is redundant.
             // A one-way inbound from a configured peer does not: dropping the dial here would
             // make the next round send `AddPeer` again while the manager still has the first.
-            if let Some(inbound) = inbound
-                && !(self.is_static_peer(&peer) && !inbound.full_duplex)
-            {
-                self.outbound_peers.remove(&peer);
-                self.unbind_peer(&peer);
-                continue;
+            if let Some(inbound) = inbound {
+                let static_peer = self.is_static_peer(&peer, eff).await;
+                if !(static_peer && !inbound.full_duplex) {
+                    self.outbound_peers.remove(&peer);
+                    self.unbind_peer(&peer);
+                    continue;
+                }
             }
             // A close at or after the dial is the bearer ending, not a failed connect.
             // Apply each close once. An uninteresting bearer is held off, including the name
@@ -848,11 +868,11 @@ impl PeerSelection {
             if let Some((at, conn_id, uninteresting)) = self.close_to_apply(view, peer, since) {
                 self.applied_close.insert(peer, at);
                 if uninteresting {
-                    self.hold_uninteresting_close(peer, now);
-                } else if self.is_static_peer(&peer) {
-                    self.hold_static_close(peer, now);
+                    self.hold_uninteresting_close(peer, now, eff).await;
+                } else if self.is_static_peer(&peer, eff).await {
+                    self.hold_static_close(peer, now, eff).await;
                 } else {
-                    self.clear_dial_holdoff(peer, &candidate);
+                    self.clear_dial_holdoff(peer, &candidate, eff).await;
                 }
                 self.outbound_peers.remove(&peer);
                 self.unbind_peer(&peer);
@@ -870,7 +890,7 @@ impl PeerSelection {
             });
             let lost = now >= since + lost_after;
             if failed || lost {
-                let names = self.related_candidates(peer);
+                let names = self.related_candidates(peer, eff).await;
                 self.outbound_peers.remove(&peer);
                 self.unbind_peer(&peer);
                 self.hold_dial_many(peer, names, now, DIAL_HOLDOFF);
@@ -887,7 +907,7 @@ impl PeerSelection {
         budget: &mut SendBudget,
     ) -> bool {
         let mut deferred = false;
-        self.expire_lost_dials(Some(view), now);
+        self.expire_lost_dials(Some(view), now, eff).await;
         let live: BTreeSet<ConnectionId> = view.connections.iter().map(|conn| conn.conn_id).collect();
         self.disconnect_sent.retain(|id| live.contains(id));
         let dropped_in: Vec<(Peer, ConnectionId)> = self
@@ -898,9 +918,9 @@ impl PeerSelection {
             .collect();
         for (peer, conn_id) in dropped_in {
             if self.close_recorded_uninteresting(view, peer, conn_id) {
-                self.hold_uninteresting_close(peer, now);
+                self.hold_uninteresting_close(peer, now, eff).await;
             } else {
-                self.hold_static_close(peer, now);
+                self.hold_static_close(peer, now, eff).await;
             }
             self.inbound_peers.remove(&peer);
             self.demoted_until.remove(&peer);
@@ -926,9 +946,9 @@ impl PeerSelection {
             .collect();
         for (peer, conn_id) in dropped_out {
             if self.close_recorded_uninteresting(view, peer, conn_id) {
-                self.hold_uninteresting_close(peer, now);
+                self.hold_uninteresting_close(peer, now, eff).await;
             } else {
-                self.hold_static_close(peer, now);
+                self.hold_static_close(peer, now, eff).await;
             }
             self.outbound_peers.remove(&peer);
             self.unbind_peer(&peer);
@@ -963,7 +983,7 @@ impl PeerSelection {
             self.consider_remote_cold(peer, conn.conn_id, now, eff, budget).await;
         }
         self.apply_uninteresting(&view.uninteresting, now);
-        self.apply_idle_closes(&view.idle_closes, now);
+        self.apply_idle_closes(&view.idle_closes, now, eff).await;
         self.sync_local_use(now, eff, budget).await;
         deferred
     }
@@ -994,11 +1014,11 @@ impl PeerSelection {
     /// close has already dropped the bearer. A dynamic peer is held off for that same interval,
     /// which is the set [`Self::regulate_peers`] excludes. A configured peer waits
     /// [`DIAL_HOLDOFF`]. A name still bound to the peer is parked until the same deadline.
-    fn apply_idle_closes(&mut self, peers: &[PeerCandidate], now: Instant) {
+    async fn apply_idle_closes(&mut self, peers: &[PeerCandidate], now: Instant, eff: &Effects<PeerSelectionMsg>) {
         for candidate in peers {
             let peer = viewed_peer(candidate);
-            if self.is_static_peer(&peer) {
-                self.hold_static_close(peer, now);
+            if self.is_static_peer(&peer, eff).await {
+                self.hold_static_close(peer, now, eff).await;
             } else {
                 self.push_dial_holdoff(PeerCandidate::from(peer), now + UNINTERESTING_RETRY);
             }
@@ -1286,7 +1306,7 @@ impl PeerSelection {
                 self.seen_generation = view.generation;
             }
         } else {
-            self.expire_lost_dials(None, now);
+            self.expire_lost_dials(None, now, eff).await;
             // Generation unchanged means the bearer set and remote temperature are unchanged.
             // A cold deadline that came due still closes from the last observation.
             self.consider_stored_cold(now, eff, &mut budget).await;
@@ -1312,10 +1332,12 @@ impl PeerSelection {
             return;
         }
         if self.next_evict_at.is_some() {
+            let protected_peers = self.eviction_protected_peers();
+            let protected_candidates = self.eviction_protected_candidates(&protected_peers, eff).await;
             eff.external(Performance::evict_records(
                 now,
-                self.eviction_protected_peers().into_iter().map(PeerCandidate::from).collect(),
-                self.eviction_protected_candidates(),
+                protected_peers.into_iter().map(PeerCandidate::from).collect(),
+                protected_candidates,
             ))
             .await;
         }
@@ -1331,7 +1353,11 @@ impl PeerSelection {
         peers
     }
 
-    fn eviction_protected_candidates(&self) -> BTreeSet<PeerCandidate> {
+    async fn eviction_protected_candidates(
+        &self,
+        peers: &BTreeSet<Peer>,
+        eff: &Effects<PeerSelectionMsg>,
+    ) -> BTreeSet<PeerCandidate> {
         let mut candidates = BTreeSet::new();
         candidates.extend(self.pending_resolve.iter().cloned());
         candidates.extend(self.bound.keys().cloned());
@@ -1339,6 +1365,10 @@ impl PeerSelection {
             if let OutboundIntent::Dialing { candidate, .. } = intent {
                 candidates.insert(candidate.clone());
             }
+        }
+        for peer in peers {
+            let names = eff.external(QueryCandidateNamesEffect::new(*peer)).await;
+            candidates.extend(names.candidates);
         }
         candidates
     }
@@ -1437,7 +1467,7 @@ pub async fn stage(mut state: PeerSelection, msg: PeerSelectionMsg, eff: Effects
             let now = eff.clock().await;
             let mut budget = state.budget();
             if origin == crate::performance::PeerSource::Static {
-                if let Some(previous) = state.replace_static_resolution(&candidate, peer) {
+                if let Some(previous) = state.replace_static_resolution(&candidate, peer, &eff).await {
                     state.retire_replaced_static(previous, &eff).await;
                 }
                 state.remember_static(peer, &eff).await;
@@ -1453,7 +1483,7 @@ pub async fn stage(mut state: PeerSelection, msg: PeerSelectionMsg, eff: Effects
                 .map(|bearer| (bearer.id, bearer.wanted));
             if state.outbound_peers.contains_key(&peer) {
                 eff.external(Performance::note_dial(origin, candidate.clone(), PeerCandidate::from(peer), now)).await;
-                if candidate.needs_resolution() {
+                if state.resolves_by_name(&candidate, &eff).await {
                     state.bound.insert(candidate.clone(), peer);
                 }
             } else if let Some((conn_id, wanted)) = duplex {
@@ -1469,7 +1499,7 @@ pub async fn stage(mut state: PeerSelection, msg: PeerSelectionMsg, eff: Effects
                         .inbound_peers
                         .get(&peer)
                         .is_some_and(|bearer| bearer.wanted == MiniProtocolUse::Diffusion);
-                    if raised && candidate.needs_resolution() {
+                    if raised && state.resolves_by_name(&candidate, &eff).await {
                         eff.external(Performance::note_dial(origin, candidate.clone(), PeerCandidate::from(peer), now))
                             .await;
                         state.bound.insert(candidate, peer);
