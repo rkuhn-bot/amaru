@@ -31,6 +31,7 @@ use crate::{
     blockfetch::Blocks,
     chainsync::ChainSyncInitiatorMsg,
     connection::{self, ConnectionMessage, MiniProtocolUse},
+    dialer,
     mempool_effects::SerializableMempoolState,
     metrics_effects::{Metrics, MetricsOps},
     network_effects::{ConnectError, Network, NetworkOps},
@@ -41,8 +42,6 @@ use crate::{
     protocol_messages::{version_data::PeerSharing, version_number::VersionNumber},
     tx_submission::ResponderParams,
 };
-
-pub mod connector;
 
 #[cfg(test)]
 mod tests;
@@ -67,7 +66,7 @@ pub enum ManagerMessage {
     FetchBlocks { from: Point, through: Point, cr: StageRef<Blocks>, id: u64, peers: Option<Vec<Peer>> },
     /// Advertise this new tip to all downstream peers.
     NewTip(Point, TraceContext<CarriedHeader>),
-    /// INTERNAL message sent by the connector stage after a connection attempt completes.
+    /// INTERNAL message sent by the dialer stage after a connection attempt completes.
     ///
     /// `attempt` is the dial [`AddPeer`](ManagerMessage::AddPeer) accepted. A connect error has
     /// no [`ConnectionId`]; the attempt number is what ties it to that dial. Two attempts to the
@@ -84,7 +83,7 @@ pub enum ManagerMessage {
     /// INTERNAL message: an outbound socket is already connected.
     ///
     /// The manager owns the socket from here. It claims the outbound slot and
-    /// starts the connection stage. The connector still reports [`Self::ConnectionResult`].
+    /// starts the connection stage. The dialer still reports [`Self::ConnectionResult`].
     Dialed(Peer, ConnectionId),
     /// INTERNAL Sent by the connection stage after a successful handshake.
     /// The manager records the bearer, including full-duplex status, on the performance resource.
@@ -197,7 +196,7 @@ pub struct Manager<MempoolState = ()> {
     pending: BTreeMap<ConnectionId, PendingConn>,
     /// Next [`OutboundState::Scheduled`] attempt. Starts at 1.
     next_attempt: u64,
-    connector: StageRef<connector::ConnectorMsg>,
+    connector: StageRef<dialer::DialerMsg>,
     magic: NetworkMagic,
     config: ManagerConfig,
     era_history: Arc<EraHistory>,
@@ -463,11 +462,11 @@ where
         self.next_attempt = self.next_attempt.wrapping_add(1);
         info!(protocols::manager::peer::CONNECT, peer);
         self.peers.entry(peer).or_default().outbound = OutboundState::Scheduled { attempt, conn_id: None };
-        eff.ensure_child(&mut self.connector, "connector", connector::stage, || {
-            connector::Connector::new(self.config.connection_timeout, eff.me())
+        eff.ensure_child(&mut self.connector, "connector", dialer::stage, || {
+            dialer::Dialer::new(self.config.connection_timeout, eff.me())
         })
         .await;
-        eff.send(&self.connector, connector::ConnectorMsg::Connect { peer, attempt }).await;
+        eff.send(&self.connector, dialer::DialerMsg::Connect { peer, attempt }).await;
     }
 
     /// The dial `AddPeer` still has outstanding, before its socket id is known.
@@ -1249,6 +1248,6 @@ where
         register_data_deserializer::<HandshakeAdmission>().boxed(),
         register_data_deserializer::<Instant>().boxed(),
     ];
-    guards.extend(connector::register_deserializers());
+    guards.extend(dialer::register_deserializers());
     guards
 }
