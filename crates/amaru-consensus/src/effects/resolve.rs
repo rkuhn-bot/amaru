@@ -15,9 +15,10 @@
 //! Name resolution for [`PeerCandidate`] as a detached external effect.
 //!
 //! Resolution runs after a candidate is selected and before dialling. The
-//! effect reads a [`ResolverResource`] and keeps the first alternative, so
-//! dialling still uses at most one [`Peer`]. A missing resolver resource
-//! fails the effect. An empty lookup is still no address.
+//! effect reads a [`ResolverResource`] and keeps the first alternative from
+//! [`Resolver`](amaru_ouroboros::Resolver), so dialling still uses at most one
+//! [`Peer`]. A missing resolver resource fails the effect. An empty lookup
+//! is still no address.
 
 use amaru_kernel::{Peer, PeerCandidate};
 use amaru_ouroboros::ResolverResource;
