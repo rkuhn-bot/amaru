@@ -14,9 +14,9 @@
 
 //! Parallel outbound connection pool for the connection manager.
 //!
-//! The [`stage`] connector queues peers that are waiting for a connection slot. At most
+//! The [`stage`] dialer queues peers that are waiting for a connection slot. At most
 //! [`DEFAULT_PARALLEL_CONNECTION`] attempts run at once. Workers perform the blocking
-//! `connect` effect and report results back to the connector, which marks them idle and
+//! `connect` effect and report results back to the dialer, which marks them idle and
 //! forwards the result to the manager.
 
 use std::{collections::VecDeque, time::Duration};
@@ -25,42 +25,44 @@ use amaru_kernel::Peer;
 use amaru_ouroboros::ConnectionId;
 use amaru_pure_stage::{Effects, StageRef};
 
-use super::ManagerMessage;
-use crate::network_effects::{ConnectError, Network, NetworkOps};
+use crate::{
+    manager::ManagerMessage,
+    network_effects::{ConnectError, Network, NetworkOps},
+};
 
 /// Maximum number of concurrent outbound connection attempts.
 pub const DEFAULT_PARALLEL_CONNECTION: usize = 10;
 
-/// Messages handled by the connector stage.
+/// Messages handled by the dialer stage.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-pub enum ConnectorMsg {
+pub enum DialerMsg {
     /// Request a connection attempt.
     ///
     /// `attempt` is the manager's id for this dial. The connect error has no [`ConnectionId`],
     /// and two attempts to the same peer can finish out of order.
     Connect { peer: Peer, attempt: u64 },
     /// A worker finished a connection attempt and is idle again.
-    WorkerDone { peer: Peer, attempt: u64, result: Result<ConnectionId, ConnectError>, worker: StageRef<ConnectJob> },
+    WorkerDone { peer: Peer, attempt: u64, result: Result<ConnectionId, ConnectError>, worker: StageRef<DialJob> },
 }
 
 /// Peer and attempt number for one outbound connect.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct ConnectJob {
+pub struct DialJob {
     peer: Peer,
     attempt: u64,
 }
 
-/// State of the connector stage: a worker pool and a queue of deferred connects.
+/// State of the dialer stage: a worker pool and a queue of deferred connects.
 #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
-pub struct Connector {
+pub struct Dialer {
     manager: StageRef<ManagerMessage>,
     connection_timeout: Duration,
-    idle: Vec<StageRef<ConnectJob>>,
-    deferred: VecDeque<ConnectJob>,
+    idle: Vec<StageRef<DialJob>>,
+    deferred: VecDeque<DialJob>,
     workers_created: usize,
 }
 
-impl Connector {
+impl Dialer {
     pub fn new(connection_timeout: Duration, manager: StageRef<ManagerMessage>) -> Self {
         Self { manager, connection_timeout, idle: Vec::new(), deferred: VecDeque::new(), workers_created: 0 }
     }
@@ -69,7 +71,7 @@ impl Connector {
         self.workers_created - self.idle.len()
     }
 
-    async fn start(&mut self, job: ConnectJob, eff: &Effects<ConnectorMsg>) {
+    async fn start(&mut self, job: DialJob, eff: &Effects<DialerMsg>) {
         if let Some(worker) = self.idle.pop() {
             eff.send(&worker, job).await;
             return;
@@ -82,7 +84,7 @@ impl Connector {
     }
 
     /// Start queued peers while a connection slot is free.
-    async fn pump(&mut self, eff: &Effects<ConnectorMsg>) {
+    async fn pump(&mut self, eff: &Effects<DialerMsg>) {
         while self.in_flight() < DEFAULT_PARALLEL_CONNECTION
             && let Some(job) = self.deferred.pop_front()
         {
@@ -91,13 +93,13 @@ impl Connector {
     }
 }
 
-/// Connector stage: queues deferred connects, limits in-flight attempts, and forwards results.
-pub async fn stage(mut state: Connector, msg: ConnectorMsg, eff: Effects<ConnectorMsg>) -> Connector {
+/// Dialer stage: queues deferred connects, limits in-flight attempts, and forwards results.
+pub async fn stage(mut state: Dialer, msg: DialerMsg, eff: Effects<DialerMsg>) -> Dialer {
     match msg {
-        ConnectorMsg::Connect { peer, attempt } => {
-            state.deferred.push_back(ConnectJob { peer, attempt });
+        DialerMsg::Connect { peer, attempt } => {
+            state.deferred.push_back(DialJob { peer, attempt });
         }
-        ConnectorMsg::WorkerDone { peer, attempt, result, worker } => {
+        DialerMsg::WorkerDone { peer, attempt, result, worker } => {
             eff.send(&state.manager, ManagerMessage::ConnectionResult { peer, attempt, result }).await;
             state.idle.push(worker);
         }
@@ -108,29 +110,29 @@ pub async fn stage(mut state: Connector, msg: ConnectorMsg, eff: Effects<Connect
 
 #[derive(Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 struct Worker {
-    connector: StageRef<ConnectorMsg>,
+    connector: StageRef<DialerMsg>,
     connection_timeout: Duration,
 }
 
 impl Worker {
-    fn new(connector: StageRef<ConnectorMsg>, connection_timeout: Duration) -> Self {
+    fn new(connector: StageRef<DialerMsg>, connection_timeout: Duration) -> Self {
         Self { connector, connection_timeout }
     }
 }
 
-async fn worker_stage(state: Worker, job: ConnectJob, eff: Effects<ConnectJob>) -> Worker {
-    let ConnectJob { peer, attempt } = job;
+async fn worker_stage(state: Worker, job: DialJob, eff: Effects<DialJob>) -> Worker {
+    let DialJob { peer, attempt } = job;
     let result = Network::new(&eff).connect(peer, state.connection_timeout).await;
-    eff.send(&state.connector, ConnectorMsg::WorkerDone { peer, attempt, result, worker: eff.me() }).await;
+    eff.send(&state.connector, DialerMsg::WorkerDone { peer, attempt, result, worker: eff.me() }).await;
     state
 }
 
 pub fn register_deserializers() -> amaru_pure_stage::DeserializerGuards {
     use amaru_pure_stage::register_data_deserializer;
     vec![
-        register_data_deserializer::<Connector>().boxed(),
-        register_data_deserializer::<ConnectorMsg>().boxed(),
-        register_data_deserializer::<ConnectJob>().boxed(),
+        register_data_deserializer::<Dialer>().boxed(),
+        register_data_deserializer::<DialerMsg>().boxed(),
+        register_data_deserializer::<DialJob>().boxed(),
         register_data_deserializer::<Worker>().boxed(),
     ]
 }
@@ -148,11 +150,11 @@ mod tests {
 
     fn setup_connector(
         timeout: Duration,
-    ) -> (SimulationBuilder, StageStateRef<ConnectorMsg, Connector>, amaru_pure_stage::Receiver<ManagerMessage>) {
+    ) -> (SimulationBuilder, StageStateRef<DialerMsg, Dialer>, amaru_pure_stage::Receiver<ManagerMessage>) {
         let mut network = SimulationBuilder::default().with_mailbox_size(64);
         let (manager_out, rx) = network.output::<ManagerMessage>("manager", 64);
         let connector = network.stage("connector", stage);
-        let connector = network.wire_up(connector, Connector::new(timeout, manager_out));
+        let connector = network.wire_up(connector, Dialer::new(timeout, manager_out));
         (network, connector, rx)
     }
 
@@ -171,7 +173,7 @@ mod tests {
         let peers: Vec<_> = (0..DEFAULT_PARALLEL_CONNECTION + 1).map(|i| Peer::for_test(3000 + i as u16)).collect();
 
         for (i, &peer) in peers.iter().enumerate() {
-            running.enqueue_msg(&connector, [ConnectorMsg::Connect { peer, attempt: i as u64 }]);
+            running.enqueue_msg(&connector, [DialerMsg::Connect { peer, attempt: i as u64 }]);
         }
 
         let mut workers = Vec::new();
@@ -226,7 +228,7 @@ mod tests {
         running.override_external_effect::<ConnectEffect>(usize::MAX, move |_| OverrideResult::handled(Ok(conn_id)));
 
         let peer = Peer::for_test(4000);
-        running.enqueue_msg(&connector, [ConnectorMsg::Connect { peer, attempt: 4 }]);
+        running.enqueue_msg(&connector, [DialerMsg::Connect { peer, attempt: 4 }]);
         running.run(Run::skip_and_resolve()).assert_idle();
 
         let msgs: Vec<_> = rx.drain().collect();
