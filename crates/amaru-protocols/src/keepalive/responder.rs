@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use amaru_kernel::Peer;
+use amaru_kernel::{Peer, PeerCandidate};
 use amaru_observability::{Instrument, debug_span};
 use amaru_ouroboros::{ConnectionId, RemoteProtocol};
 use amaru_pure_stage::{DeserializerGuards, Effects, StageRef, Void};
@@ -79,8 +79,9 @@ impl StageState<State, Responder> for KeepAliveResponder {
                 let peer = self.peer;
                 let conn_id = self.conn_id;
                 async move {
-                    let remote_use =
-                        PeerTrack::new(eff).note_remote_protocol(peer, conn_id, RemoteProtocol::KeepAlive, true).await;
+                    let remote_use = PeerTrack::new(eff)
+                        .note_remote_protocol(PeerCandidate::from(peer), conn_id, RemoteProtocol::KeepAlive, true)
+                        .await;
                     crate::connection::notify_remote_use(eff, &self.notify, remote_use).await;
                     Ok((Some(ResponderAction::SendResponse(cookie)), self))
                 }
@@ -89,7 +90,12 @@ impl StageState<State, Responder> for KeepAliveResponder {
             }
             ResponderResult::Done => {
                 let remote_use = PeerTrack::new(eff)
-                    .note_remote_protocol(self.peer, self.conn_id, RemoteProtocol::KeepAlive, false)
+                    .note_remote_protocol(
+                        PeerCandidate::from(self.peer),
+                        self.conn_id,
+                        RemoteProtocol::KeepAlive,
+                        false,
+                    )
                     .await;
                 crate::connection::notify_remote_use(eff, &self.notify, remote_use).await;
                 Ok((None, self))

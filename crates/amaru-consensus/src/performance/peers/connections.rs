@@ -92,7 +92,7 @@ fn roll_share_window(entry: &mut ShareRequests, at: ObservedAt) {
 
 impl PeerPerformance {
     pub fn record_connection_established(&mut self, conn: ConnectionRecord, at: ObservedAt) {
-        let peer = PeerCandidate::from(conn.peer);
+        let peer = conn.peer.clone();
         let advertisable = conn.advertisable;
         self.connections.insert(conn.conn_id, LiveConnection { record: conn, use_applied_at: None });
         self.record_advertisability(&peer, advertisable, instant_of(at));
@@ -114,7 +114,7 @@ impl PeerPerformance {
         let Some(live) = self.connections.get(&conn_id) else {
             return;
         };
-        if &PeerCandidate::from(live.record.peer) != peer {
+        if &live.record.peer != peer {
             return;
         }
         // Captured before the mark is dropped with the bearer. The next view would otherwise
@@ -123,7 +123,7 @@ impl PeerPerformance {
         self.connections.remove(&conn_id);
         self.last_close.insert(peer.clone(), CloseRecord { conn_id, reason, at, uninteresting });
         self.note_activity(peer, instant_of(at));
-        let still_live = self.connections.values().any(|live| &PeerCandidate::from(live.record.peer) == peer);
+        let still_live = self.connections.values().any(|live| &live.record.peer == peer);
         if !still_live {
             self.clear_availability(peer);
         }
@@ -147,7 +147,7 @@ impl PeerPerformance {
         let Some(live) = self.connections.get_mut(&conn_id) else {
             return;
         };
-        if &PeerCandidate::from(live.record.peer) != peer {
+        if &live.record.peer != peer {
             return;
         }
         live.record.local_use = local_use;
@@ -186,7 +186,7 @@ impl PeerPerformance {
         at: ObservedAt,
     ) -> Option<MiniProtocolUse> {
         let live = self.connections.get_mut(&conn_id)?;
-        if &PeerCandidate::from(live.record.peer) != peer {
+        if &live.record.peer != peer {
             return None;
         }
         let prev = live.record.remote_initiators.derived();
@@ -220,10 +220,7 @@ impl PeerPerformance {
     ///
     /// A mark whose bearer is already gone is not stored and does not move the generation.
     pub fn record_uninteresting(&mut self, peer: &PeerCandidate, conn_id: ConnectionId, at: ObservedAt) {
-        let live = self
-            .connections
-            .values()
-            .any(|live| &PeerCandidate::from(live.record.peer) == peer && live.record.conn_id == conn_id);
+        let live = self.connections.values().any(|live| &live.record.peer == peer && live.record.conn_id == conn_id);
         if !live {
             return;
         }
@@ -248,10 +245,7 @@ impl PeerPerformance {
             return;
         };
         let conn_id = mark.conn_id;
-        let live = self
-            .connections
-            .values()
-            .any(|live| &PeerCandidate::from(live.record.peer) == peer && live.record.conn_id == conn_id);
+        let live = self.connections.values().any(|live| &live.record.peer == peer && live.record.conn_id == conn_id);
         if !live {
             self.uninteresting.remove(peer);
         }

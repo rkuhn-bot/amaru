@@ -22,7 +22,7 @@
 
 use std::{collections::BTreeSet, future::Future, net::SocketAddr, pin::Pin, sync::Arc, time::Duration};
 
-use amaru_kernel::Peer;
+use amaru_kernel::PeerCandidate;
 
 use crate::{ConnectionDirection, ConnectionId};
 
@@ -145,7 +145,7 @@ pub enum CloseReason {
 /// `established_at` is when the handshake completed. Later observations pass their own time.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ConnectionRecord {
-    pub peer: Peer,
+    pub peer: PeerCandidate,
     pub conn_id: ConnectionId,
     pub direction: ConnectionDirection,
     pub full_duplex: bool,
@@ -181,13 +181,19 @@ pub trait PeerTracking: Send + Sync + 'static {
     ///
     /// When it was the peer's last live bearer, claims for that peer are cleared. Reputation
     /// (ever-connected, malus, adversarial) is kept.
-    fn record_connection_closed(&self, peer: Peer, conn_id: ConnectionId, reason: CloseReason, at: ObservedAt);
+    fn record_connection_closed(&self, peer: PeerCandidate, conn_id: ConnectionId, reason: CloseReason, at: ObservedAt);
 
     /// Outbound dial failed before handshake. Does not mark the peer ever-connected.
-    fn record_connect_failed(&self, peer: Peer, at: ObservedAt);
+    fn record_connect_failed(&self, peer: PeerCandidate, at: ObservedAt);
 
     /// The connection task applied `local_use` on an established bearer.
-    fn record_local_use_applied(&self, peer: Peer, conn_id: ConnectionId, local_use: MiniProtocolUse, at: ObservedAt);
+    fn record_local_use_applied(
+        &self,
+        peer: PeerCandidate,
+        conn_id: ConnectionId,
+        local_use: MiniProtocolUse,
+        at: ObservedAt,
+    );
 
     /// Set or clear one remote-initiator bit on an established bearer.
     ///
@@ -197,7 +203,7 @@ pub trait PeerTracking: Send + Sync + 'static {
     /// leaves the temperature in place still refreshes the peer's activity time.
     fn record_remote_use(
         &self,
-        peer: Peer,
+        peer: PeerCandidate,
         conn_id: ConnectionId,
         protocol: RemoteProtocol,
         active: bool,
@@ -217,7 +223,7 @@ pub trait PeerTracking: Send + Sync + 'static {
     fn remote_use(&self, conn_id: ConnectionId) -> PeerTrackingFuture<MiniProtocolUse>;
 
     /// One keep-alive round trip.
-    fn record_keepalive_rtt(&self, peer: Peer, rtt: Duration, at: ObservedAt);
+    fn record_keepalive_rtt(&self, peer: PeerCandidate, rtt: Duration, at: ObservedAt);
 
     /// Addresses learned from `from`.
     ///
@@ -225,30 +231,35 @@ pub trait PeerTracking: Send + Sync + 'static {
     /// shared pool is afterwards. The caller logs that result.
     fn record_shared_peers(
         &self,
-        from: Peer,
+        from: PeerCandidate,
         addrs: Vec<SocketAddr>,
         at: ObservedAt,
     ) -> PeerTrackingFuture<SharedPeersRecorded>;
 
     /// An inbound share request from `requester` was answered.
-    fn record_share_request_served(&self, requester: Peer, amount: u8, at: ObservedAt);
+    fn record_share_request_served(&self, requester: PeerCandidate, amount: u8, at: ObservedAt);
 
     /// ChainSync found no usable intersection on this bearer.
     ///
     /// The latest mark for `peer` replaces any earlier one. The write bumps the generation peer
     /// selection watches. It does not choose the next header or block.
-    fn record_uninteresting(&self, peer: Peer, conn_id: ConnectionId, at: ObservedAt);
+    fn record_uninteresting(&self, peer: PeerCandidate, conn_id: ConnectionId, at: ObservedAt);
 
     /// An established inbound bearer was closed because no responder protocol was running.
     ///
     /// The write bumps the generation peer selection watches and stays after the bearer is gone.
     /// Selection decides whether to dial `peer` later.
-    fn record_idle_close(&self, peer: Peer, at: ObservedAt);
+    fn record_idle_close(&self, peer: PeerCandidate, at: ObservedAt);
 
     /// Addresses to send in a share reply.
     ///
     /// The worker copies the candidates. The caller draws the sample from the requester seed.
-    fn query_share_peers(&self, requester: Peer, amount: u8, now: ObservedAt) -> PeerTrackingFuture<Vec<SocketAddr>>;
+    fn query_share_peers(
+        &self,
+        requester: PeerCandidate,
+        amount: u8,
+        now: ObservedAt,
+    ) -> PeerTrackingFuture<Vec<SocketAddr>>;
 }
 
 /// Resource type installed beside the consensus performance handle. Both names refer to one worker.

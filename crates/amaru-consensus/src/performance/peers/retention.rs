@@ -82,8 +82,7 @@ impl PeerPerformance {
         protected_peers: &BTreeSet<PeerCandidate>,
         protected_candidates: &BTreeSet<PeerCandidate>,
     ) -> EvictBatch {
-        let live: BTreeSet<PeerCandidate> =
-            self.connections.values().map(|live| PeerCandidate::from(live.record.peer)).collect();
+        let live: BTreeSet<PeerCandidate> = self.connections.values().map(|live| live.record.peer.clone()).collect();
         let (record_budget, shared_budget) = self.eviction_budgets();
         let (record_examined, removed_records) =
             self.evict_peer_records(now, record_budget, &live, protected_peers, protected_candidates);
@@ -472,7 +471,7 @@ mod tests {
         let observed_at = ObservedAt::new(at.sim_elapsed(), Duration::ZERO);
         peers.record_connection_established(
             ConnectionRecord {
-                peer,
+                peer: PeerCandidate::from(peer),
                 conn_id: ConnectionId::initial(),
                 direction: ConnectionDirection::Outbound,
                 full_duplex: false,
@@ -633,7 +632,7 @@ mod tests {
         peers.record_advertisability(&PeerCandidate::from(scored), true, fresh);
         peers.record_connection_established(
             ConnectionRecord {
-                peer: Peer::for_test(60_002),
+                peer: PeerCandidate::from(Peer::for_test(60_002)),
                 conn_id: ConnectionId::initial(),
                 direction: ConnectionDirection::Outbound,
                 full_duplex: false,

@@ -14,7 +14,7 @@
 
 use std::time::Duration;
 
-use amaru_kernel::Peer;
+use amaru_kernel::{Peer, PeerCandidate};
 use amaru_observability::{Instrument, debug, debug_span};
 use amaru_ouroboros::ConnectionId;
 use amaru_pure_stage::{DeserializerGuards, Effects, Instant, StageRef, Void};
@@ -121,7 +121,7 @@ impl StageState<State, Initiator> for KeepAliveInitiator {
                     conn_id = self.conn_id.as_u64(),
                     round_trip_micros
                 );
-                PeerTrack::new(eff).record_keepalive_rtt(self.peer, round_trip, received_at).await;
+                PeerTrack::new(eff).record_keepalive_rtt(PeerCandidate::from(self.peer), round_trip, received_at).await;
             }
             self.cookie = input.cookie.next();
             if self.pending_close {
