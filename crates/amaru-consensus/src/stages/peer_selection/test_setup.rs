@@ -62,6 +62,9 @@ pub struct TestPrep {
     /// This is the mapping a resolve effect would already have recorded. It does
     /// not replace [`Self::resolve`].
     pub resolutions: BTreeMap<PeerCandidate, Vec<(u16, Peer)>>,
+    /// Failure deadlines written into the resolutions table after install.
+    /// The instant is the deadline itself.
+    pub failures: BTreeMap<PeerCandidate, Instant>,
     /// When set, `QueryPeerView` returns this view instead of reading the resource.
     pub scripted_view: Option<crate::performance::PeerView>,
     /// Recorded on the resource before the stage runs. A new candidate bumps the generation.
@@ -102,6 +105,7 @@ pub fn test_prep_with_snapshot(static_names: &[&str], snapshot_names: &[&str]) -
         peer_mix,
         resolve: BTreeMap::new(),
         resolutions: BTreeMap::new(),
+        failures: BTreeMap::new(),
         scripted_view: None,
         learned_share: None,
         established: None,
@@ -139,6 +143,11 @@ pub fn register_guards() -> DeserializerGuards {
         amaru_pure_stage::register_data_deserializer::<crate::performance::AlternativesSnapshot>().boxed(),
         amaru_pure_stage::register_effect_deserializer::<crate::performance::QueryCandidateNamesEffect>().boxed(),
         amaru_pure_stage::register_data_deserializer::<crate::performance::CandidateNamesSnapshot>().boxed(),
+        amaru_pure_stage::register_effect_deserializer::<crate::performance::QueryResolveFailuresEffect>().boxed(),
+        amaru_pure_stage::register_data_deserializer::<crate::performance::ResolveFailures>().boxed(),
+        amaru_pure_stage::register_effect_deserializer::<crate::performance::NoteResolveFailureEffect>().boxed(),
+        amaru_pure_stage::register_effect_deserializer::<crate::performance::NoteResolveSuccessEffect>().boxed(),
+        amaru_pure_stage::register_effect_deserializer::<crate::performance::RetainResolveFailuresEffect>().boxed(),
         amaru_pure_stage::register_data_deserializer::<PeerCandidate>().boxed(),
         amaru_pure_stage::register_effect_deserializer::<crate::performance::SourceCountsEffect>().boxed(),
         amaru_pure_stage::register_effect_deserializer::<crate::performance::EvictRecordsEffect>().boxed(),
@@ -241,6 +250,9 @@ fn setup_preload_with_mode(
             crate::performance::install_peer_resolutions(resources);
             for (candidate, alternatives) in &prep.resolutions {
                 crate::performance::record_resolution(resources, candidate.clone(), alternatives.clone());
+            }
+            for (candidate, until) in &prep.failures {
+                crate::performance::note_failed_until(resources, candidate.clone(), *until);
             }
         },
         |running| {

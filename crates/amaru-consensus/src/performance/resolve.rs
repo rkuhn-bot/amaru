@@ -19,17 +19,28 @@
 //! one [`Peer`]. The writer is stored under [`ResolutionsWriterResource`],
 //! which only this module can name, so no other effect can update the
 //! installed table. A missing resolver, writer, or reader fails the effect.
+//! A successful lookup emits `RESOLVED` once. An empty lookup emits
+//! `RESOLVE_FAILED` once when the resolver returned a reason. Both events
+//! stay on `protocols::peer_selection::peer`.
 //!
-//! Reads are [`QueryAlternativesEffect`] and [`QueryCandidateNamesEffect`].
-//! Both are synchronous: the snapshot is the effect response, so a replay
-//! restores the copy instead of looking at the live table. A socket candidate
-//! is its own alternative and does not consult the table.
+//! Reads are [`QueryAlternativesEffect`], [`QueryCandidateNamesEffect`], and
+//! [`QueryResolveFailuresEffect`]. The retry deadline is written by
+//! [`NoteResolveFailureEffect`] and dropped by [`RetainResolveFailuresEffect`].
+//! Those effects are synchronous: simulated duration stays zero, so the
+//! deadline is the stage clock the caller passes in. A socket candidate is
+//! its own alternative and does not consult the table.
 
-use std::collections::BTreeSet;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    time::Duration,
+};
 
 use amaru_kernel::{Peer, PeerCandidate};
-use amaru_ouroboros::{NON_SRV_PRIORITY, PeerResolutions, ResolutionsWriter, ResolverResource};
-use amaru_pure_stage::{BoxFuture, DurationDist, ExternalEffectAPI, Resources, SendData};
+use amaru_observability::{info, warn};
+use amaru_ouroboros::{
+    LookupResult, NON_SRV_PRIORITY, PeerResolutions, ResolutionTime, ResolutionsWriter, ResolverResource,
+};
+use amaru_pure_stage::{BoxFuture, DurationDist, ExternalEffectAPI, Instant, Resources, SendData};
 
 use super::PeerSource;
 
@@ -97,7 +108,8 @@ pub struct ResolvePeerCandidateResult {
 /// The airlock is acked immediately via [`amaru_pure_stage::Effects::detach`]; the mapped
 /// [`ResolvePeerCandidateResult`] is later enqueued on the calling stage. The full alternative
 /// list is recorded before that result is returned. An empty answer does not clear a previous
-/// success, and this result is still `peer: None` for the empty answer.
+/// success, and this result is still `peer: None` for the empty answer. The resolution event
+/// is emitted here, once, before that result is returned.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ResolvePeerCandidate {
     pub candidate: PeerCandidate,
@@ -117,11 +129,144 @@ impl ExternalEffectAPI for ResolvePeerCandidate {
 
     fn run(self: Box<Self>, resources: Resources) -> BoxFuture<'static, Box<dyn SendData>> {
         self.wrap(|this| async move {
-            let alternatives = lookup(&resources, &this.candidate).await;
-            let peer = alternatives.first().map(|(_, peer)| *peer);
-            record(&resources, this.candidate.clone(), alternatives);
+            let lookup = lookup(&resources, &this.candidate).await;
+            let peer = lookup.alternatives.first().map(|(_, peer)| *peer);
+            if let Some(peer) = peer {
+                info!(
+                    protocols::peer_selection::peer::RESOLVED,
+                    candidate = this.candidate.to_string(),
+                    origin = this.origin.as_str(),
+                    peer,
+                );
+            } else if let Some(failure) = lookup.failure.as_ref() {
+                warn!(
+                    protocols::peer_selection::peer::RESOLVE_FAILED,
+                    candidate = failure.candidate.as_str(),
+                    reason = failure.reason.as_str(),
+                );
+            }
+            record(&resources, this.candidate.clone(), lookup.alternatives);
             ResolvePeerCandidateResult { candidate: this.candidate, origin: this.origin, peer }
         })
+    }
+}
+
+/// How long a failed name stays out of selection.
+///
+/// Static and dynamic names use the same delay. Ledger peer selection in
+/// Haskell does not keep a per-name backoff for dynamic names; this is the
+/// delay already applied to both.
+pub const RESOLUTION_RETRY_DELAY: Duration = Duration::from_secs(30);
+
+/// Failure deadlines still stored for every candidate, including expired ones.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ResolveFailures {
+    pub deadlines: BTreeMap<PeerCandidate, Instant>,
+}
+
+/// Synchronous copy of every stored failure deadline.
+///
+/// Expired deadlines are included. The stage drops them with
+/// [`RetainResolveFailuresEffect`]. Until then, an expired deadline still
+/// makes a round due. Simulated duration stays zero.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct QueryResolveFailuresEffect;
+
+impl ExternalEffectAPI for QueryResolveFailuresEffect {
+    type Response = ResolveFailures;
+
+    fn run(self: Box<Self>, resources: Resources) -> BoxFuture<'static, Box<dyn SendData>> {
+        #[expect(clippy::expect_used)]
+        let table = resources.get::<PeerResolutions>().expect("QueryResolveFailuresEffect requires PeerResolutions");
+        let deadlines = table.failures().into_iter().map(|(candidate, time)| (candidate, instant_of(time))).collect();
+        self.wrap_sync(ResolveFailures { deadlines })
+    }
+}
+
+/// Record that `candidate` failed at `at`.
+///
+/// The stored deadline is `at` plus [`RESOLUTION_RETRY_DELAY`]. Simulated
+/// duration stays zero, so `at` remains the stage clock the caller read.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NoteResolveFailureEffect {
+    pub candidate: PeerCandidate,
+    pub at: Instant,
+}
+
+impl NoteResolveFailureEffect {
+    pub fn new(candidate: PeerCandidate, at: Instant) -> Self {
+        Self { candidate, at }
+    }
+}
+
+impl ExternalEffectAPI for NoteResolveFailureEffect {
+    type Response = ();
+
+    fn run(self: Box<Self>, resources: Resources) -> BoxFuture<'static, Box<dyn SendData>> {
+        #[expect(clippy::expect_used)]
+        let installed = resources
+            .get::<ResolutionsWriterResource>()
+            .expect("NoteResolveFailureEffect requires a ResolutionsWriterResource");
+        let until = resolution_time(self.at + RESOLUTION_RETRY_DELAY);
+        installed.writer.note_failed(self.candidate.clone(), until);
+        self.wrap_sync(())
+    }
+}
+
+/// Record that `candidate` resolved at `at`.
+///
+/// A stored failure deadline is left in place. Selection drops it when it
+/// expires, through [`RetainResolveFailuresEffect`]. Simulated duration stays
+/// zero.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NoteResolveSuccessEffect {
+    pub candidate: PeerCandidate,
+    pub at: Instant,
+}
+
+impl NoteResolveSuccessEffect {
+    pub fn new(candidate: PeerCandidate, at: Instant) -> Self {
+        Self { candidate, at }
+    }
+}
+
+impl ExternalEffectAPI for NoteResolveSuccessEffect {
+    type Response = ();
+
+    fn run(self: Box<Self>, resources: Resources) -> BoxFuture<'static, Box<dyn SendData>> {
+        #[expect(clippy::expect_used)]
+        let installed = resources
+            .get::<ResolutionsWriterResource>()
+            .expect("NoteResolveSuccessEffect requires a ResolutionsWriterResource");
+        installed.writer.note_resolved(self.candidate.clone(), resolution_time(self.at));
+        self.wrap_sync(())
+    }
+}
+
+/// Drop failure deadlines that are at or before `now`.
+///
+/// Simulated duration stays zero.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RetainResolveFailuresEffect {
+    pub now: Instant,
+}
+
+impl RetainResolveFailuresEffect {
+    pub fn new(now: Instant) -> Self {
+        Self { now }
+    }
+}
+
+impl ExternalEffectAPI for RetainResolveFailuresEffect {
+    type Response = ();
+
+    fn run(self: Box<Self>, resources: Resources) -> BoxFuture<'static, Box<dyn SendData>> {
+        #[expect(clippy::expect_used)]
+        let installed = resources
+            .get::<ResolutionsWriterResource>()
+            .expect("RetainResolveFailuresEffect requires a ResolutionsWriterResource");
+        installed.writer.retain_failures(resolution_time(self.now));
+        self.wrap_sync(())
     }
 }
 
@@ -179,13 +324,23 @@ impl ExternalEffectAPI for QueryCandidateNamesEffect {
     }
 }
 
-async fn lookup(resources: &Resources, candidate: &PeerCandidate) -> Vec<(u16, Peer)> {
+async fn lookup(resources: &Resources, candidate: &PeerCandidate) -> LookupResult {
     // Drop the resource-map guard before the lookup. Holding it across the
     // await would serialize every other resource.
     #[expect(clippy::expect_used)]
     let resolver =
         resources.get::<ResolverResource>().expect("ResolvePeerCandidate requires a ResolverResource").clone();
     resolver.resolve(candidate.clone()).await
+}
+
+fn resolution_time(at: Instant) -> ResolutionTime {
+    let elapsed = at.sim_elapsed();
+    let epoch_offset = at.duration_since_global_epoch().saturating_sub(elapsed);
+    ResolutionTime::new(elapsed, epoch_offset)
+}
+
+fn instant_of(time: ResolutionTime) -> Instant {
+    Instant::at_offset(time.elapsed(), time.epoch_offset())
 }
 
 fn record(resources: &Resources, candidate: PeerCandidate, alternatives: Vec<(u16, Peer)>) {
@@ -215,26 +370,38 @@ pub fn record_resolution(resources: &Resources, candidate: PeerCandidate, altern
     record(resources, candidate, alternatives);
 }
 
+/// Store a failure deadline exactly, without adding [`RESOLUTION_RETRY_DELAY`].
+#[cfg(any(test, feature = "test-utils"))]
+pub fn note_failed_until(resources: &Resources, candidate: PeerCandidate, until: Instant) {
+    #[expect(clippy::expect_used)]
+    let installed =
+        resources.get::<ResolutionsWriterResource>().expect("note_failed_until requires a ResolutionsWriterResource");
+    installed.writer.note_failed(candidate, resolution_time(until));
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
         collections::{BTreeMap, BTreeSet, VecDeque},
         sync::Arc,
+        time::Duration,
     };
 
     use amaru_kernel::{DnsName, Peer, PeerCandidate};
-    use amaru_ouroboros::{PeerResolutions, Resolver, ResolverResource};
+    use amaru_ouroboros::{LookupResult, PeerResolutions, Resolver, ResolverResource};
     use amaru_pure_stage::{
-        BoxFuture, Effects, ExternalEffectAPI, Resources, StageGraph, StageResponse, register_data_deserializer,
-        register_effect_deserializer,
+        BoxFuture, Effects, ExternalEffectAPI, Instant, Resources, StageGraph, StageResponse,
+        register_data_deserializer, register_effect_deserializer,
         simulation::{Run, SimulationBuilder},
         trace_buffer::TraceEntry,
     };
     use parking_lot::Mutex;
 
     use super::{
-        AlternativesSnapshot, CandidateNamesSnapshot, QueryAlternativesEffect, QueryCandidateNamesEffect,
-        ResolvePeerCandidate, ResolvePeerCandidateResult, install_peer_resolutions,
+        AlternativesSnapshot, CandidateNamesSnapshot, NoteResolveFailureEffect, NoteResolveSuccessEffect,
+        QueryAlternativesEffect, QueryCandidateNamesEffect, QueryResolveFailuresEffect, RESOLUTION_RETRY_DELAY,
+        ResolvePeerCandidate, ResolvePeerCandidateResult, RetainResolveFailuresEffect, install_peer_resolutions,
+        instant_of,
     };
     use crate::performance::PeerSource;
 
@@ -268,10 +435,15 @@ mod tests {
     }
 
     impl Resolver for Scripted {
-        fn resolve(&self, candidate: PeerCandidate) -> BoxFuture<'static, Vec<(u16, Peer)>> {
+        fn resolve(&self, candidate: PeerCandidate) -> BoxFuture<'static, LookupResult> {
             self.seen.lock().push(self.table.alternatives(&candidate));
             let answer = self.answers.lock().pop_front().unwrap_or_default();
-            Box::pin(async move { answer })
+            let result = if answer.is_empty() {
+                LookupResult::failed(candidate.to_string(), "no viable address")
+            } else {
+                LookupResult::addresses(answer)
+            };
+            Box::pin(async move { result })
         }
     }
 
@@ -389,6 +561,24 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "NoteResolveFailureEffect requires a ResolutionsWriterResource")]
+    fn missing_writer_fails_the_note_effect() {
+        let rt = runtime();
+        let resources = Resources::default();
+        let at = Instant::at_offset(Duration::ZERO, Duration::ZERO);
+
+        drive::<NoteResolveFailureEffect>(&rt, &resources, NoteResolveFailureEffect::new(host(), at));
+    }
+
+    #[test]
+    #[should_panic(expected = "QueryResolveFailuresEffect requires PeerResolutions")]
+    fn missing_reader_fails_the_failure_query() {
+        let rt = runtime();
+
+        drive::<QueryResolveFailuresEffect>(&rt, &Resources::default(), QueryResolveFailuresEffect);
+    }
+
+    #[test]
     fn the_worker_reads_the_table_the_resolve_effect_writes() {
         let rt = runtime();
         let resources = Resources::default();
@@ -474,5 +664,53 @@ mod tests {
         }
         assert_eq!(resolved.map(|result| result.peer), Some(Some(second)));
         assert_eq!(snapshot, Some(AlternativesSnapshot { candidate, alternatives: vec![(10, second), (0, first)] }));
+    }
+
+    #[test]
+    fn failure_deadline_keeps_the_stage_clock() {
+        let rt = runtime();
+        let resources = Resources::default();
+        install_peer_resolutions(&resources);
+        let candidate = host();
+        let at = Instant::at_offset(Duration::from_secs(10), Duration::from_secs(100));
+        let until = at + RESOLUTION_RETRY_DELAY;
+        drive::<NoteResolveFailureEffect>(&rt, &resources, NoteResolveFailureEffect::new(candidate.clone(), at));
+
+        let stored = drive::<QueryResolveFailuresEffect>(&rt, &resources, QueryResolveFailuresEffect)
+            .deadlines
+            .get(&candidate)
+            .copied();
+        let stored = stored.expect("the failure deadline is stored");
+        assert_eq!(stored.sim_elapsed(), until.sim_elapsed());
+        assert_eq!(stored.duration_since_global_epoch(), until.duration_since_global_epoch());
+
+        drive::<NoteResolveSuccessEffect>(&rt, &resources, NoteResolveSuccessEffect::new(candidate.clone(), at));
+        assert_eq!(
+            drive::<QueryResolveFailuresEffect>(&rt, &resources, QueryResolveFailuresEffect)
+                .deadlines
+                .get(&candidate)
+                .map(|deadline| deadline.duration_since_global_epoch()),
+            Some(until.duration_since_global_epoch())
+        );
+        assert_eq!(
+            resources
+                .get::<PeerResolutions>()
+                .unwrap()
+                .resolved_at(&candidate)
+                .map(instant_of)
+                .map(|time| { (time.sim_elapsed(), time.duration_since_global_epoch()) }),
+            Some((at.sim_elapsed(), at.duration_since_global_epoch()))
+        );
+
+        drive::<RetainResolveFailuresEffect>(&rt, &resources, RetainResolveFailuresEffect::new(at));
+        assert!(
+            drive::<QueryResolveFailuresEffect>(&rt, &resources, QueryResolveFailuresEffect)
+                .deadlines
+                .contains_key(&candidate)
+        );
+
+        drive::<RetainResolveFailuresEffect>(&rt, &resources, RetainResolveFailuresEffect::new(until));
+        assert!(drive::<QueryResolveFailuresEffect>(&rt, &resources, QueryResolveFailuresEffect).deadlines.is_empty());
+        assert!(resources.get::<PeerResolutions>().unwrap().resolved_at(&candidate).is_some());
     }
 }
