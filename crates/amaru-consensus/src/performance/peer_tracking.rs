@@ -20,7 +20,7 @@
 
 use std::{collections::BTreeSet, net::SocketAddr, sync::Arc, time::Duration};
 
-use amaru_kernel::Peer;
+use amaru_kernel::PeerCandidate;
 use amaru_ouroboros::{
     CloseReason, ConnectionId, ConnectionRecord, MiniProtocolUse, ObservedAt, PeerTracking, PeerTrackingFuture,
     PeerTrackingResource, RemoteProtocol,
@@ -58,15 +58,27 @@ impl PeerTracking for Performance {
         })
     }
 
-    fn record_connection_closed(&self, peer: Peer, conn_id: ConnectionId, reason: CloseReason, at: ObservedAt) {
+    fn record_connection_closed(
+        &self,
+        peer: PeerCandidate,
+        conn_id: ConnectionId,
+        reason: CloseReason,
+        at: ObservedAt,
+    ) {
         self.submit(PerformanceOp::Peer(PeerOp::RecordConnectionClosed { peer, conn_id, reason, at }));
     }
 
-    fn record_connect_failed(&self, peer: Peer, at: ObservedAt) {
+    fn record_connect_failed(&self, peer: PeerCandidate, at: ObservedAt) {
         self.submit(PerformanceOp::Peer(PeerOp::RecordConnectFailed { peer, at }));
     }
 
-    fn record_local_use_applied(&self, peer: Peer, conn_id: ConnectionId, local_use: MiniProtocolUse, at: ObservedAt) {
+    fn record_local_use_applied(
+        &self,
+        peer: PeerCandidate,
+        conn_id: ConnectionId,
+        local_use: MiniProtocolUse,
+        at: ObservedAt,
+    ) {
         self.submit(PerformanceOp::Peer(PeerOp::RecordLocalUseApplied { peer, conn_id, local_use, at }));
     }
 
@@ -92,7 +104,7 @@ impl PeerTracking for Performance {
 
     fn record_remote_use(
         &self,
-        peer: Peer,
+        peer: PeerCandidate,
         conn_id: ConnectionId,
         protocol: RemoteProtocol,
         active: bool,
@@ -107,13 +119,13 @@ impl PeerTracking for Performance {
         })
     }
 
-    fn record_keepalive_rtt(&self, peer: Peer, rtt: Duration, at: ObservedAt) {
+    fn record_keepalive_rtt(&self, peer: PeerCandidate, rtt: Duration, at: ObservedAt) {
         self.submit(PerformanceOp::Peer(PeerOp::RecordKeepaliveSample { peer, rtt, at }));
     }
 
     fn record_shared_peers(
         &self,
-        from: Peer,
+        from: PeerCandidate,
         addrs: Vec<SocketAddr>,
         at: ObservedAt,
     ) -> PeerTrackingFuture<amaru_ouroboros::SharedPeersRecorded> {
@@ -127,19 +139,24 @@ impl PeerTracking for Performance {
         })
     }
 
-    fn record_share_request_served(&self, requester: Peer, amount: u8, at: ObservedAt) {
+    fn record_share_request_served(&self, requester: PeerCandidate, amount: u8, at: ObservedAt) {
         self.submit(PerformanceOp::Peer(PeerOp::RecordShareRequestServed { requester, amount, at }));
     }
 
-    fn record_uninteresting(&self, peer: Peer, conn_id: ConnectionId, at: ObservedAt) {
+    fn record_uninteresting(&self, peer: PeerCandidate, conn_id: ConnectionId, at: ObservedAt) {
         self.submit(PerformanceOp::Peer(PeerOp::RecordUninteresting { peer, conn_id, at }));
     }
 
-    fn record_idle_close(&self, peer: Peer, at: ObservedAt) {
+    fn record_idle_close(&self, peer: PeerCandidate, at: ObservedAt) {
         self.submit(PerformanceOp::Peer(PeerOp::RecordIdleClose { peer, at }));
     }
 
-    fn query_share_peers(&self, requester: Peer, amount: u8, now: ObservedAt) -> PeerTrackingFuture<Vec<SocketAddr>> {
+    fn query_share_peers(
+        &self,
+        requester: PeerCandidate,
+        amount: u8,
+        now: ObservedAt,
+    ) -> PeerTrackingFuture<Vec<SocketAddr>> {
         let this = self.clone();
         Box::pin(async move {
             let (reply, rx) = oneshot::channel();
@@ -147,6 +164,7 @@ impl PeerTracking for Performance {
             this.submit(PerformanceOp::Peer(PeerOp::ShareReplyCandidates { now, reply }));
             #[expect(clippy::expect_used)]
             let candidates = rx.await.expect("performance worker dropped share-peer reply");
+            let requester = requester.as_peer().unwrap_or_else(|| unreachable!("share requester is a socket"));
             sample_share_peers(&requester, amount, &candidates, share_reply_seed(&requester))
         })
     }

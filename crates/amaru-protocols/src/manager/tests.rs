@@ -19,7 +19,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use amaru_kernel::{NetworkMagic, PREPROD_ERA_HISTORY, Peer};
+use amaru_kernel::{NetworkMagic, PREPROD_ERA_HISTORY, Peer, PeerCandidate};
 use amaru_metrics::{
     Meter, MetricsEvent,
     protocol::{ConnectionManagerMetrics, ProtocolMetrics},
@@ -147,7 +147,7 @@ fn record_for(
     at: ObservedAt,
 ) -> ConnectionRecord {
     ConnectionRecord {
-        peer,
+        peer: PeerCandidate::from(peer),
         conn_id,
         direction,
         full_duplex: false,
@@ -276,7 +276,10 @@ fn remove_peer_closes_each_bearer_and_still_notifies() {
     let at = observed_at(sim.running.now());
     assert_eq!(
         sim.recorder.closed(),
-        vec![(peer, inbound, CloseReason::LocalDisconnect, at), (peer, outbound, CloseReason::LocalDisconnect, at),]
+        vec![
+            (PeerCandidate::from(peer), inbound, CloseReason::LocalDisconnect, at),
+            (PeerCandidate::from(peer), outbound, CloseReason::LocalDisconnect, at),
+        ]
     );
 }
 
@@ -299,7 +302,7 @@ fn bearer_death_closes_with_bearer_ended_and_a_later_death_does_not_write_again(
     sim.running.run(Run::skip_and_resolve()).assert_idle();
 
     let at = observed_at(sim.running.now());
-    assert_eq!(sim.recorder.closed(), vec![(peer, conn_id, CloseReason::BearerEnded, at)]);
+    assert_eq!(sim.recorder.closed(), vec![(PeerCandidate::from(peer), conn_id, CloseReason::BearerEnded, at)]);
     assert!(sim.recorder.connect_failures().is_empty());
 }
 
@@ -314,7 +317,7 @@ fn failed_attempt_is_recorded_once_and_still_notified() {
     sim.running.run(Run::skip_and_resolve()).assert_idle();
 
     let at = observed_at(sim.running.now());
-    assert_eq!(sim.recorder.connect_failures(), vec![(peer, at)]);
+    assert_eq!(sim.recorder.connect_failures(), vec![(PeerCandidate::from(peer), at)]);
     assert!(sim.recorder.established().is_empty());
 }
 
@@ -336,7 +339,7 @@ fn initiator_death_before_handshake_is_recorded_once() {
     sim.running.run(Run::skip_and_resolve()).assert_idle();
 
     assert_eq!(sim.recorder.connect_failures().len(), 1);
-    assert_eq!(sim.recorder.connect_failures()[0].0, peer);
+    assert_eq!(sim.recorder.connect_failures()[0].0, PeerCandidate::from(peer));
     assert!(sim.recorder.established().is_empty());
     assert!(sim.recorder.closed().is_empty());
 }
@@ -364,7 +367,7 @@ fn rejected_outbound_duplicate_death_does_not_fail_the_live_connection() {
     let at = observed_at(sim.running.now());
     assert_eq!(sim.recorder.established().len(), 1);
     assert_eq!(sim.recorder.established()[0].0.conn_id, live);
-    assert_eq!(sim.recorder.closed(), vec![(peer, live, CloseReason::BearerEnded, at)]);
+    assert_eq!(sim.recorder.closed(), vec![(PeerCandidate::from(peer), live, CloseReason::BearerEnded, at)]);
 }
 
 #[test]
@@ -392,8 +395,8 @@ fn inbound_handshake_is_refused_past_the_hard_limit() {
 
     assert_eq!(sim.recorder.established().len(), 1);
     assert_eq!(sim.recorder.established()[0].0.conn_id, live);
-    assert_eq!(sim.recorder.established()[0].0.peer, first);
-    assert!(sim.recorder.established().iter().all(|(record, _)| record.peer != grace));
+    assert_eq!(sim.recorder.established()[0].0.peer, PeerCandidate::from(first));
+    assert!(sim.recorder.established().iter().all(|(record, _)| record.peer != PeerCandidate::from(grace)));
     assert!(sim.recorder.closed().is_empty());
     assert!(sim.connection_rx.drain().next().is_none());
     assert!(sim.extra_rx.drain().next().is_none());
@@ -530,7 +533,13 @@ fn replaced_inbound_death_after_the_outbound_slot_moves_is_not_a_failed_dial() {
     assert_eq!(replaced, vec![ConnectionMessage::Disconnect]);
     assert!(sim.recorder.connect_failures().is_empty());
     let closed: Vec<_> = sim.recorder.closed().into_iter().map(|(peer, id, reason, _)| (peer, id, reason)).collect();
-    assert_eq!(closed, vec![(peer, inbound, CloseReason::LocalDisconnect), (peer, live, CloseReason::BearerEnded),]);
+    assert_eq!(
+        closed,
+        vec![
+            (PeerCandidate::from(peer), inbound, CloseReason::LocalDisconnect),
+            (PeerCandidate::from(peer), live, CloseReason::BearerEnded),
+        ]
+    );
     assert!(sim.recorder.established().iter().any(|(record, _)| record.conn_id == replaced_by));
 
     let state = sim.running.get_state(&sim.manager).expect("manager idle");
@@ -584,7 +593,10 @@ fn a_static_inbound_is_kept_when_the_soft_limit_is_full() {
     );
     sim.running.run(Run::skip_and_resolve()).assert_idle();
     assert!(
-        sim.recorder.established().iter().any(|(record, _)| record.conn_id == ids[1] && record.peer == static_peer),
+        sim.recorder
+            .established()
+            .iter()
+            .any(|(record, _)| record.conn_id == ids[1] && record.peer == PeerCandidate::from(static_peer)),
         "a static peer above the soft limit is a kept inbound"
     );
     assert!(sim.extra_rx.drain().next().is_none(), "past the hard limit no stage is started");
