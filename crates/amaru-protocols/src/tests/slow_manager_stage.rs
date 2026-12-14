@@ -40,6 +40,7 @@ pub async fn slow_manager_stage(manager: Manager, msg: ManagerMessage, eff: Effe
         ManagerMessage::NewTip(_, _) => {}
         ManagerMessage::FetchBlocks { .. } => {}
         ManagerMessage::ConnectionResult { .. } => {}
+        ManagerMessage::Dialed(_, _) => {}
         ManagerMessage::SetLocalUse { .. } => {}
         ManagerMessage::RememberStatic(_) => {}
         ManagerMessage::ForgetStatic(_) => {}
