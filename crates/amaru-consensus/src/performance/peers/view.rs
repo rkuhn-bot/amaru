@@ -16,15 +16,15 @@
 
 use std::collections::BTreeMap;
 
-use amaru_kernel::Peer;
+use amaru_kernel::PeerCandidate;
 use amaru_ouroboros::{CloseReason, ConnectionDirection, ConnectionId, MiniProtocolUse, ObservedAt, RemoteInitiators};
 
-use super::{PeerPerformance, row_peer};
+use super::PeerPerformance;
 
 /// One live bearer, with the local use the connection task has applied.
 #[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ViewConnection {
-    pub peer: Peer,
+    pub peer: PeerCandidate,
     pub conn_id: ConnectionId,
     pub direction: ConnectionDirection,
     pub full_duplex: bool,
@@ -37,7 +37,7 @@ pub struct ViewConnection {
 /// One intersection-not-found mark recorded after `since`.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UninterestingMark {
-    pub peer: Peer,
+    pub peer: PeerCandidate,
     pub conn_id: ConnectionId,
 }
 
@@ -58,14 +58,14 @@ pub enum DialOutcome {
 pub struct PeerView {
     pub generation: u64,
     pub connections: Vec<ViewConnection>,
-    pub connect_failures: BTreeMap<Peer, ObservedAt>,
+    pub connect_failures: BTreeMap<PeerCandidate, ObservedAt>,
     /// Latest close of each peer. The caller applies a close only when it is at or after the dial.
-    pub closes: BTreeMap<Peer, DialOutcome>,
+    pub closes: BTreeMap<PeerCandidate, DialOutcome>,
     /// Marks whose generation is newer than the `since` the caller passed.
     pub uninteresting: Vec<UninterestingMark>,
     /// Inbound idle closes newer than `since`. The bearer may already be gone.
     #[serde(default)]
-    pub idle_closes: Vec<Peer>,
+    pub idle_closes: Vec<PeerCandidate>,
 }
 
 impl PeerPerformance {
@@ -82,7 +82,7 @@ impl PeerPerformance {
         for live in self.connections.values() {
             let record = &live.record;
             connections.push(ViewConnection {
-                peer: record.peer,
+                peer: PeerCandidate::from(record.peer),
                 conn_id: record.conn_id,
                 direction: record.direction,
                 full_duplex: record.full_duplex,
@@ -97,7 +97,7 @@ impl PeerPerformance {
             .iter()
             .map(|(peer, close)| {
                 (
-                    row_peer(peer),
+                    peer.clone(),
                     DialOutcome::Closed {
                         at: close.at,
                         reason: close.reason,
@@ -110,16 +110,16 @@ impl PeerPerformance {
         let mut uninteresting = Vec::new();
         for (peer, mark) in &self.uninteresting {
             if mark.generation > since_generation {
-                uninteresting.push(UninterestingMark { peer: row_peer(peer), conn_id: mark.conn_id });
+                uninteresting.push(UninterestingMark { peer: peer.clone(), conn_id: mark.conn_id });
             }
         }
         let mut idle_closes = Vec::new();
         for (peer, generation) in &self.idle_closes {
             if *generation > since_generation {
-                idle_closes.push(row_peer(peer));
+                idle_closes.push(peer.clone());
             }
         }
-        let connect_failures = self.last_connect_failure.iter().map(|(peer, at)| (row_peer(peer), *at)).collect();
+        let connect_failures = self.last_connect_failure.iter().map(|(peer, at)| (peer.clone(), *at)).collect();
         Some(PeerView {
             generation: self.generation,
             connections,
