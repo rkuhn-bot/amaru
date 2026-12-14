@@ -380,7 +380,7 @@ fn an_expired_static_resolve_backoff_retries_on_that_round() {
     let mut prep = test_prep(&[]);
     prep.extra_static.insert(name.clone());
     prep.state.target_upstream_peers = 0;
-    prep.state.resolve_backoff.insert(name, sim_t0());
+    prep.failures.insert(name, sim_t0());
     far_deadlines(&mut prep.state);
     prep.scripted_view = Some(peer_view(1, Vec::new(), BTreeMap::new()));
 
@@ -394,7 +394,7 @@ fn a_future_static_resolve_backoff_waits() {
     let mut prep = test_prep(&[]);
     prep.extra_static.insert(name.clone());
     prep.state.target_upstream_peers = 0;
-    prep.state.resolve_backoff.insert(name, sim_t0() + Duration::from_secs(30));
+    prep.failures.insert(name, sim_t0() + Duration::from_secs(30));
     far_deadlines(&mut prep.state);
     prep.scripted_view = Some(peer_view(1, Vec::new(), BTreeMap::new()));
 

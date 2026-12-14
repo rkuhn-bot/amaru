@@ -26,13 +26,42 @@ use amaru_kernel::{Peer, PeerCandidate};
 /// Lower values are preferred, matching RFC 2782.
 pub const NON_SRV_PRIORITY: u16 = 0;
 
-/// Resolves a [`PeerCandidate`] to ordered dial alternatives.
+/// Why a lookup produced no dialable address.
 ///
-/// Each item is `(priority, address)`. The vector is ordered with lower
-/// priority first, so a caller that dials one address uses the first item.
-/// An empty vector means there is no dialable address. A lookup failure and
-/// an answer with no usable address are not distinguished, and the reason
-/// is not part of the result.
+/// `candidate` is the string recorded on `RESOLVE_FAILED`. A host lookup uses
+/// `host:port`. An SRV lookup uses the CIP-0155 query name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LookupFailure {
+    pub candidate: String,
+    pub reason: String,
+}
+
+/// One name lookup.
+///
+/// `alternatives` is ordered with lower priority first. An empty vector means
+/// there is no dialable address. `failure` is the reason when the resolver has
+/// one. A non-empty list leaves `failure` empty: a target that failed inside a
+/// successful SRV lookup is not a failure of the candidate.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LookupResult {
+    pub alternatives: Vec<(u16, Peer)>,
+    pub failure: Option<LookupFailure>,
+}
+
+impl LookupResult {
+    pub fn addresses(alternatives: Vec<(u16, Peer)>) -> Self {
+        Self { alternatives, failure: None }
+    }
+
+    pub fn failed(candidate: impl Into<String>, reason: impl Into<String>) -> Self {
+        Self {
+            alternatives: Vec::new(),
+            failure: Some(LookupFailure { candidate: candidate.into(), reason: reason.into() }),
+        }
+    }
+}
+
+/// Resolves a [`PeerCandidate`] to ordered dial alternatives.
 ///
 /// - [`PeerCandidate::Socket`] yields [`NON_SRV_PRIORITY`] and that socket, with no lookup.
 /// - [`PeerCandidate::Host`] is an A/AAAA lookup of the hostname at the candidate's port.
@@ -43,7 +72,7 @@ pub const NON_SRV_PRIORITY: u16 = 0;
 ///   Usable records are ordered by RFC 2782 priority (lower first), without
 ///   weighted sampling. Each item uses the record's priority and port.
 pub trait Resolver: Send + Sync + 'static {
-    fn resolve(&self, candidate: &PeerCandidate) -> BoxFuture<'static, Vec<(u16, Peer)>>;
+    fn resolve(&self, candidate: &PeerCandidate) -> BoxFuture<'static, LookupResult>;
 }
 
 /// This type alias makes the signature above easier to write.
@@ -55,9 +84,9 @@ pub type ResolverResource = Arc<dyn Resolver>;
 /// Deterministic [`Resolver`] whose answers are fixed at construction.
 ///
 /// A [`PeerCandidate::Socket`] yields itself and ignores the map. Any other
-/// candidate returns the stored alternatives in the stored order, or an empty
-/// list when the name is absent. The map is not reordered: the caller decides
-/// which address is first.
+/// candidate returns the stored alternatives in the stored order. An absent
+/// name has no addresses and a failure reason. The map is not reordered: the
+/// caller decides which address is first.
 #[cfg(any(test, feature = "test-utils"))]
 #[derive(Clone, Debug, Default)]
 pub struct FakeResolver {
@@ -74,12 +103,13 @@ impl FakeResolver {
 
 #[cfg(any(test, feature = "test-utils"))]
 impl Resolver for FakeResolver {
-    fn resolve(&self, candidate: &PeerCandidate) -> BoxFuture<'static, Vec<(u16, Peer)>> {
+    fn resolve(&self, candidate: &PeerCandidate) -> BoxFuture<'static, LookupResult> {
         let result = match candidate {
-            PeerCandidate::Socket(peer) => vec![(NON_SRV_PRIORITY, *peer)],
-            PeerCandidate::Host { .. } | PeerCandidate::Srv { .. } => {
-                self.alternatives.get(candidate).cloned().unwrap_or_default()
-            }
+            PeerCandidate::Socket(peer) => LookupResult::addresses(vec![(NON_SRV_PRIORITY, *peer)]),
+            PeerCandidate::Host { .. } | PeerCandidate::Srv { .. } => match self.alternatives.get(candidate).cloned() {
+                Some(alternatives) => LookupResult::addresses(alternatives),
+                None => LookupResult::failed(candidate.to_string(), "no viable address"),
+            },
         };
         Box::pin(std::future::ready(result))
     }
@@ -119,14 +149,20 @@ mod tests {
         let candidate = host("relay.example");
         let resolver = FakeResolver::new(BTreeMap::from([(candidate.clone(), vec![(10, first), (1, second)])]));
 
-        assert_eq!(ready(resolver.resolve(&candidate)), vec![(10, first), (1, second)]);
+        let result = ready(resolver.resolve(&candidate));
+        assert_eq!(result.alternatives, vec![(10, first), (1, second)]);
+        assert!(result.failure.is_none());
     }
 
     #[test]
     fn unknown_name_returns_no_addresses() {
         let resolver = FakeResolver::default();
 
-        assert!(ready(resolver.resolve(&host("missing.example"))).is_empty());
+        let result = ready(resolver.resolve(&host("missing.example")));
+        assert!(result.alternatives.is_empty());
+        let failure = result.failure.expect("an absent name has a reason");
+        assert_eq!(failure.candidate, "missing.example:3001");
+        assert_eq!(failure.reason, "no viable address");
     }
 
     #[test]
@@ -136,6 +172,8 @@ mod tests {
         let candidate = PeerCandidate::socket(socket);
         let resolver = FakeResolver::new(BTreeMap::from([(candidate.clone(), vec![(4, other)])]));
 
-        assert_eq!(ready(resolver.resolve(&candidate)), vec![(NON_SRV_PRIORITY, socket)]);
+        let result = ready(resolver.resolve(&candidate));
+        assert_eq!(result.alternatives, vec![(NON_SRV_PRIORITY, socket)]);
+        assert!(result.failure.is_none());
     }
 }
