@@ -126,9 +126,11 @@ pub use peers::{
     STATIC_MALUS_HALF_LIFE, SelectOutboundParams, SelectPeersParams, SelectUsing, ShareRequestRecord,
     SharedIngestResult, SourceCounts, UNINTERESTING_IMPULSE, UninterestingMark, ViewConnection, malus_at,
 };
+#[cfg(any(test, feature = "test-utils"))]
+pub use resolve::record_resolution;
 pub use resolve::{
     AlternativesSnapshot, CandidateNamesSnapshot, QueryAlternativesEffect, QueryCandidateNamesEffect,
-    ResolvePeerCandidate, ResolvePeerCandidateResult, install_peer_resolutions,
+    ResolvePeerCandidate, ResolvePeerCandidateResult, install_peer_resolutions, literal_socket,
 };
 use spans::HeaderSpanBook;
 #[doc(hidden)]

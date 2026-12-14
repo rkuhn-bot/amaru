@@ -20,15 +20,15 @@ use std::{
 use amaru_kernel::PeerCandidate;
 use amaru_observability::tracing::Level;
 use amaru_ouroboros::{
-    CloseReason, ConnectionDirection, ConnectionId, ConnectionRecord, ObservedAt, PeerTracking, RemoteInitiators,
-    RemoteProtocol,
+    CloseReason, ConnectionDirection, ConnectionId, ConnectionRecord, NON_SRV_PRIORITY, ObservedAt, PeerTracking,
+    RemoteInitiators, RemoteProtocol,
 };
 use amaru_protocols::{connection::MiniProtocolUse, manager::ManagerMessage};
 use amaru_pure_stage::{Effect, simulation::SimulationRunning, trace_buffer::TraceEntry};
 
 use super::*;
 use crate::{
-    performance::{DialOutcome, PeerPerformance, PeerView, ResourcePerformance, ViewConnection},
+    performance::{DialOutcome, PeerPerformance, PeerView, ResourcePerformance, ViewConnection, literal_socket},
     stages::{
         peer_selection::test_setup::{SIM_INITIAL_CLOCK_SECS, TestPrep, setup, sim_t0, test_prep},
         test_utils::start_in_era,
@@ -304,7 +304,6 @@ fn a_banned_static_hostname_is_not_resolved_again() {
         }),
     );
     let state = ps_state(&running);
-    assert_eq!(state.resolved_static.get(&name).copied(), Some(peer));
     assert!(!state.static_candidates.contains(&PeerCandidate::from(peer)));
     assert_eq!(state.dial_holdoff.get(&name).copied(), Some(sim_t0() + Duration::from_secs(60)));
     assert!(!manager_sends(&running).iter().any(|msg| matches!(msg, ManagerMessage::AddPeer(_))));
@@ -314,8 +313,10 @@ fn a_banned_static_hostname_is_not_resolved_again() {
 #[test]
 fn an_idle_close_of_a_resolved_static_socket_is_two_seconds() {
     let peer = TestPrep::peer("9.9.9.9:9");
+    let name = relay();
     let mut prep = test_prep(&[]);
-    prep.state.resolved_static.insert(relay(), peer);
+    prep.extra_static.insert(name.clone());
+    prep.resolutions.insert(name, vec![(NON_SRV_PRIORITY, peer)]);
     prep.state.target_upstream_peers = 0;
     far_deadlines(&mut prep.state);
     let mut view = peer_view(1, Vec::new(), BTreeMap::new());
@@ -326,6 +327,51 @@ fn an_idle_close_of_a_resolved_static_socket_is_two_seconds() {
     let state = ps_state(&running);
     assert_eq!(state.dial_holdoff.get(&PeerCandidate::from(peer)).copied(), Some(sim_t0() + DIAL_HOLDOFF));
     assert!(!manager_sends(&running).iter().any(|msg| matches!(msg, ManagerMessage::AddPeer(_))));
+}
+
+#[test]
+fn a_recorded_static_name_dials_its_head_without_resolving() {
+    let peer = TestPrep::peer("9.9.9.9:9");
+    let name = relay();
+    let mut prep = test_prep(&[]);
+    prep.extra_static.insert(name.clone());
+    prep.resolutions.insert(name.clone(), vec![(NON_SRV_PRIORITY, peer)]);
+    prep.state.target_upstream_peers = 0;
+    far_deadlines(&mut prep.state);
+    prep.scripted_view = Some(peer_view(1, Vec::new(), BTreeMap::new()));
+
+    let (running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Tick);
+    let state = ps_state(&running);
+    assert!(
+        manager_sends(&running).iter().any(|msg| matches!(msg, ManagerMessage::AddPeer(dialled) if *dialled == peer))
+    );
+    assert_eq!(state.bound.get(&name).copied(), Some(peer));
+    assert_eq!(counted_detached::<crate::effects::ResolvePeerCandidate>(&running), 0);
+}
+
+#[test]
+fn a_later_address_of_a_static_name_still_fills_an_upstream_slot() {
+    let head = TestPrep::peer("9.9.9.9:9");
+    let other = TestPrep::peer("8.8.8.8:8");
+    let dynamic = TestPrep::peer("7.7.7.7:7");
+    let name = relay();
+    let mut prep = test_prep(&[]);
+    prep.extra_static.insert(name.clone());
+    prep.resolutions.insert(name, vec![(NON_SRV_PRIORITY, head), (10, other)]);
+    prep.state.target_upstream_peers = 1;
+    prep.peer_mix = "ledger~1".parse().expect("ledger-only mix");
+    prep.ledger_write = Some(BTreeSet::from([PeerCandidate::from(dynamic)]));
+    prep.state
+        .outbound_peers
+        .insert(other, OutboundIntent::Dialing { since: sim_t0(), candidate: PeerCandidate::from(other) });
+    far_deadlines(&mut prep.state);
+    prep.scripted_view = Some(peer_view(1, Vec::new(), BTreeMap::new()));
+
+    let (running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Tick);
+    let sends = manager_sends(&running);
+    assert!(sends.iter().any(|msg| matches!(msg, ManagerMessage::AddPeer(peer) if *peer == head)));
+    assert!(!sends.iter().any(|msg| matches!(msg, ManagerMessage::AddPeer(peer) if *peer == dynamic)));
+    assert!(ps_state(&running).outbound_peers.contains_key(&other));
 }
 
 #[test]
@@ -396,7 +442,7 @@ fn a_static_hostname_drops_the_previous_socket_when_dns_changes() {
         ],
     );
     let state = ps_state(&running);
-    assert_eq!(state.resolved_static.get(&name).copied(), Some(second));
+    assert_eq!(state.bound.get(&name).copied(), Some(second));
     assert!(!state.static_candidates.contains(&PeerCandidate::from(first)));
     assert!(!state.outbound_peers.contains_key(&first));
     assert!(matches!(state.outbound_peers.get(&second), Some(OutboundIntent::Dialing { .. })));
@@ -434,7 +480,7 @@ fn a_configured_socket_stays_when_a_hostname_moves_off_it() {
     );
     let state = ps_state(&running);
     assert!(state.static_candidates.contains(&PeerCandidate::from(listed)));
-    assert_eq!(state.resolved_static.get(&name).copied(), Some(moved));
+    assert_eq!(state.bound.get(&name).copied(), Some(moved));
     assert!(matches!(state.outbound_peers.get(&listed), Some(OutboundIntent::Dialing { .. })));
     assert!(matches!(state.outbound_peers.get(&moved), Some(OutboundIntent::Dialing { .. })));
     let sends = manager_sends(&running);
@@ -682,11 +728,11 @@ fn a_round_sends_at_most_upstream_plus_downstream_commands() {
         prep.state.cooldowns.cooldown_until.insert(peer, sim_t0() + Duration::from_secs(60));
         connections.push(view_conn(peer, conn_id, ConnectionDirection::Inbound, MiniProtocolUse::None));
     }
-    let peers: Vec<Peer> = connections.iter().map(|conn| conn.peer.as_peer().expect("socket")).collect();
+    let peers: Vec<Peer> = connections.iter().map(|conn| literal_socket(&conn.peer).expect("socket")).collect();
     for conn in &connections {
         prep.state
             .inbound_peers
-            .insert(conn.peer.as_peer().expect("socket"), DesiredBearer::adopt(conn, MiniProtocolUse::None));
+            .insert(literal_socket(&conn.peer).expect("socket"), DesiredBearer::adopt(conn, MiniProtocolUse::None));
     }
     prep.scripted_view = Some(peer_view(1, connections, BTreeMap::new()));
 

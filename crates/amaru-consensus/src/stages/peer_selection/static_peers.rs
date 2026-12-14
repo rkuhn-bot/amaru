@@ -16,14 +16,31 @@
 //!
 //! Each `--peer` address is dialled until an outbound bearer exists, or an inbound bearer has
 //! negotiated full duplex. A one-way inbound keeps its socket and still gets an outbound dial.
+//! The current address of a hostname is the resolutions table, read through
+//! [`QueryAlternativesEffect`](crate::performance::QueryAlternativesEffect). This stage does not
+//! keep its own copy. A live dial is still recorded in [`PeerSelection`]'s `bound` map.
 
 use amaru_kernel::{Peer, PeerCandidate};
-use amaru_ouroboros::ConnectionId;
+use amaru_ouroboros::{ConnectionId, NON_SRV_PRIORITY};
 use amaru_protocols::{connection::MiniProtocolUse, manager::ManagerMessage};
 use amaru_pure_stage::{Effects, Instant};
 
 use super::{OutboundIntent, PeerSelection, PeerSelectionMsg};
-use crate::{effects::ResolvePeerCandidate, performance::PeerSource};
+use crate::{
+    effects::ResolvePeerCandidate,
+    performance::{PeerSource, QueryAlternativesEffect, QueryCandidateNamesEffect},
+};
+
+/// Socket when the alternatives read is the trivial socket case.
+///
+/// A hostname that resolved to one priority-0 address is not this case: the
+/// candidate is the name, not that socket.
+pub(super) fn literal_resolution(candidate: &PeerCandidate, alternatives: &[(u16, Peer)]) -> Option<Peer> {
+    let [(priority, peer)] = alternatives else {
+        return None;
+    };
+    (*priority == NON_SRV_PRIORITY && candidate == &PeerCandidate::from(*peer)).then_some(*peer)
+}
 
 /// What one configured peer still needs this round.
 pub(super) enum StaticStep {
@@ -82,29 +99,59 @@ pub(super) fn static_step(look: &StaticLook) -> StaticStep {
 }
 
 impl PeerSelection {
-    pub(super) fn is_static_peer(&self, peer: &Peer) -> bool {
-        self.static_candidates.contains(&PeerCandidate::from(*peer))
-            || self.resolved_static.values().any(|resolved| resolved == peer)
-            || self.bound.iter().any(|(candidate, bound)| bound == peer && self.static_candidates.contains(candidate))
+    async fn alternatives(&self, candidate: &PeerCandidate, eff: &Effects<PeerSelectionMsg>) -> Vec<(u16, Peer)> {
+        eff.external(QueryAlternativesEffect::new(candidate.clone())).await.alternatives
     }
 
-    /// Record the socket a configured hostname resolved to.
+    /// Whether `candidate` is a name rather than a literal socket.
     ///
-    /// Returns the previous socket when it must be dropped: it changed, and the operator did not
-    /// also list that socket in `--peer`.
-    pub(super) fn replace_static_resolution(&mut self, candidate: &PeerCandidate, peer: Peer) -> Option<Peer> {
-        if !candidate.needs_resolution() {
+    /// The alternatives effect answers this. A socket is `(NON_SRV_PRIORITY, that socket)`
+    /// and does not consult the table. A name is never that pair.
+    pub(super) async fn resolves_by_name(&self, candidate: &PeerCandidate, eff: &Effects<PeerSelectionMsg>) -> bool {
+        literal_resolution(candidate, &self.alternatives(candidate, eff).await).is_none()
+    }
+
+    pub(super) async fn is_static_peer(&self, peer: &Peer, eff: &Effects<PeerSelectionMsg>) -> bool {
+        if self.static_candidates.contains(&PeerCandidate::from(*peer)) {
+            return true;
+        }
+        if self.bound.iter().any(|(candidate, bound)| bound == peer && self.static_candidates.contains(candidate)) {
+            return true;
+        }
+        // The table lists every address of a name. Only the dial head is the
+        // configured socket; a later alternative stays an ordinary peer.
+        let names = eff.external(QueryCandidateNamesEffect::new(*peer)).await;
+        for name in names.candidates {
+            if !self.static_candidates.contains(&name) {
+                continue;
+            }
+            let alternatives = self.alternatives(&name, eff).await;
+            if alternatives.first().is_some_and(|(_, head)| head == peer) {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Previous live socket of a configured hostname, when it must be dropped.
+    ///
+    /// The resolutions table already holds the new address when this runs, so the
+    /// previous address is the live binding. A socket the operator also listed in
+    /// `--peer` is not dropped. A literal socket candidate has no previous name.
+    pub(super) async fn replace_static_resolution(
+        &mut self,
+        candidate: &PeerCandidate,
+        peer: Peer,
+        eff: &Effects<PeerSelectionMsg>,
+    ) -> Option<Peer> {
+        if !self.resolves_by_name(candidate, eff).await {
             return None;
         }
-        if self.bound.get(candidate).is_some_and(|bound| *bound != peer) {
+        let previous = self.bound.get(candidate).copied().filter(|bound| *bound != peer);
+        if previous.is_some() {
             self.bound.remove(candidate);
         }
-        match self.resolved_static.insert(candidate.clone(), peer) {
-            Some(previous) if previous != peer && !self.static_candidates.contains(&PeerCandidate::from(previous)) => {
-                Some(previous)
-            }
-            _ => None,
-        }
+        previous.filter(|previous| !self.static_candidates.contains(&PeerCandidate::from(*previous)))
     }
 
     /// Drop a socket that a configured hostname no longer resolves to.
@@ -140,10 +187,8 @@ impl PeerSelection {
         let candidates: Vec<PeerCandidate> = self.static_candidates.iter().cloned().collect();
         let mut dials = Vec::new();
         for candidate in candidates {
-            let peer = candidate
-                .as_peer()
-                .or_else(|| self.resolved_static.get(&candidate).copied())
-                .or_else(|| self.bound.get(&candidate).copied());
+            let alternatives = self.alternatives(&candidate, eff).await;
+            let peer = alternatives.first().map(|(_, peer)| *peer).or_else(|| self.bound.get(&candidate).copied());
             let outbound = peer.and_then(|peer| self.outbound_peers.get(&peer));
             let (outbound_dialing, outbound_connected) = match outbound {
                 Some(OutboundIntent::Dialing { .. }) => (true, None),
@@ -154,7 +199,7 @@ impl PeerSelection {
                 self.inbound_peers.get(&peer).map(|bearer| (bearer.id, bearer.full_duplex, bearer.wanted))
             });
             let step = static_step(&StaticLook {
-                needs_resolution: candidate.needs_resolution(),
+                needs_resolution: literal_resolution(&candidate, &alternatives).is_none(),
                 pending_or_backoff: self.pending_resolve.contains(&candidate)
                     || self.resolve_backoff.get(&candidate).is_some_and(|until| *until > now),
                 held: self.dial_holdoff.get(&candidate).is_some_and(|until| *until > now),
