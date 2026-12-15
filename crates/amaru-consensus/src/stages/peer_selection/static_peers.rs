@@ -208,7 +208,8 @@ impl PeerSelection {
         }
         match outbound {
             Some(OutboundIntent::Dialing { id, conn: None, .. }) => {
-                self.release_dial(id);
+                // The connect can still be in flight. Cancel does not free that address yet.
+                self.defer_claim_release(id, now);
                 eff.send(&self.dialer, amaru_protocols::dialer::DialerMsg::Cancel(peer)).await;
             }
             Some(OutboundIntent::Dialing { id, since, candidate, conn: Some(conn_id) }) => {
