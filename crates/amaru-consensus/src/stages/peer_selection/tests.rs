@@ -23,7 +23,7 @@ use amaru_ouroboros::{
     CloseReason, ConnectionDirection, ConnectionId, ConnectionRecord, NON_SRV_PRIORITY, ObservedAt, PeerTracking,
     RemoteInitiators, RemoteProtocol,
 };
-use amaru_protocols::{connection::MiniProtocolUse, manager::ManagerMessage};
+use amaru_protocols::{connection::MiniProtocolUse, dialer::DialerMsg, manager::ManagerMessage};
 use amaru_pure_stage::{Effect, simulation::SimulationRunning, trace_buffer::TraceEntry};
 
 use super::*;
@@ -119,6 +119,15 @@ fn manager_sends(running: &SimulationRunning) -> Vec<ManagerMessage> {
         .collect()
 }
 
+fn dialer_sends(running: &SimulationRunning) -> Vec<DialerMsg> {
+    suspends(running)
+        .into_iter()
+        .filter_map(|effect| {
+            if let Effect::Send { msg, .. } = effect { msg.cast::<DialerMsg>().ok().map(|msg| *msg) } else { None }
+        })
+        .collect()
+}
+
 fn timeout_delays(running: &SimulationRunning) -> Vec<Duration> {
     suspends(running)
         .into_iter()
@@ -158,9 +167,9 @@ fn a_zero_upstream_target_still_dials_static_peers() {
     let mut prep = test_prep(&["10.0.0.1:1", "10.0.0.2:2"]);
     prep.state.target_upstream_peers = 0;
     let (running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Initialize);
-    let dials: Vec<_> = manager_sends(&running)
+    let dials: Vec<_> = dialer_sends(&running)
         .into_iter()
-        .filter_map(|msg| if let ManagerMessage::AddPeer(peer) = msg { Some(peer) } else { None })
+        .filter_map(|msg| if let DialerMsg::Dial(peer) = msg { Some(peer) } else { None })
         .collect();
     assert_eq!(dials, vec![TestPrep::peer("10.0.0.1:1"), TestPrep::peer("10.0.0.2:2")]);
 }
@@ -182,9 +191,7 @@ fn a_full_dynamic_set_still_dials_a_static_peer() {
         BTreeMap::new(),
     ));
     let (running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Tick);
-    assert!(
-        manager_sends(&running).iter().any(|msg| matches!(msg, ManagerMessage::AddPeer(peer) if *peer == static_peer))
-    );
+    assert!(dialer_sends(&running).iter().any(|msg| matches!(msg, DialerMsg::Dial(peer) if *peer == static_peer)));
 }
 
 #[test]
@@ -202,7 +209,7 @@ fn a_static_duplex_inbound_is_promoted_without_a_second_dial() {
         BTreeMap::new(),
     ));
     let (running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Tick);
-    assert!(!manager_sends(&running).iter().any(|msg| matches!(msg, ManagerMessage::AddPeer(_))));
+    assert!(!dialer_sends(&running).iter().any(|msg| matches!(msg, DialerMsg::Dial(_))));
     assert_eq!(set_local_uses(&running), vec![(peer, MiniProtocolUse::Diffusion)]);
     assert_eq!(wanted_any(&ps_state(&running), peer), MiniProtocolUse::Diffusion);
 }
@@ -232,7 +239,7 @@ fn a_static_duplex_inbound_is_promoted_while_the_outbound_is_diffusion() {
 
     let (running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Tick);
     let state = ps_state(&running);
-    assert!(!manager_sends(&running).iter().any(|msg| matches!(msg, ManagerMessage::AddPeer(_))));
+    assert!(!dialer_sends(&running).iter().any(|msg| matches!(msg, DialerMsg::Dial(_))));
     assert_eq!(set_local_uses(&running), vec![(peer, MiniProtocolUse::Diffusion)]);
     assert_eq!(wanted_any(&state, peer), MiniProtocolUse::Diffusion);
     assert_eq!(wanted(&state, peer), MiniProtocolUse::Diffusion);
@@ -259,7 +266,7 @@ fn a_static_one_way_inbound_keeps_the_outbound_dial() {
     ));
     let (running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Tick);
     assert!(matches!(ps_state(&running).outbound_peers.get(&peer), Some(OutboundIntent::Dialing { .. })));
-    assert!(!manager_sends(&running).iter().any(|msg| matches!(msg, ManagerMessage::AddPeer(_))));
+    assert!(!dialer_sends(&running).iter().any(|msg| matches!(msg, DialerMsg::Dial(_))));
 }
 
 #[test]
@@ -306,7 +313,7 @@ fn a_banned_static_hostname_is_not_resolved_again() {
     let state = ps_state(&running);
     assert!(!state.static_candidates.contains(&PeerCandidate::from(peer)));
     assert_eq!(state.dial_holdoff.get(&name).copied(), Some(sim_t0() + Duration::from_secs(60)));
-    assert!(!manager_sends(&running).iter().any(|msg| matches!(msg, ManagerMessage::AddPeer(_))));
+    assert!(!dialer_sends(&running).iter().any(|msg| matches!(msg, DialerMsg::Dial(_))));
     assert_eq!(counted_detached::<crate::effects::ResolvePeerCandidate>(&running), 0);
 }
 
@@ -326,7 +333,7 @@ fn an_idle_close_of_a_resolved_static_socket_is_two_seconds() {
     let (running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Tick);
     let state = ps_state(&running);
     assert_eq!(state.dial_holdoff.get(&PeerCandidate::from(peer)).copied(), Some(sim_t0() + DIAL_HOLDOFF));
-    assert!(!manager_sends(&running).iter().any(|msg| matches!(msg, ManagerMessage::AddPeer(_))));
+    assert!(!dialer_sends(&running).iter().any(|msg| matches!(msg, DialerMsg::Dial(_))));
 }
 
 #[test]
@@ -342,9 +349,7 @@ fn a_recorded_static_name_dials_its_head_without_resolving() {
 
     let (running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Tick);
     let state = ps_state(&running);
-    assert!(
-        manager_sends(&running).iter().any(|msg| matches!(msg, ManagerMessage::AddPeer(dialled) if *dialled == peer))
-    );
+    assert!(dialer_sends(&running).iter().any(|msg| matches!(msg, DialerMsg::Dial(dialled) if *dialled == peer)));
     assert_eq!(state.bound.get(&name).copied(), Some(peer));
     assert_eq!(counted_detached::<crate::effects::ResolvePeerCandidate>(&running), 0);
 }
@@ -368,9 +373,9 @@ fn a_later_address_of_a_static_name_still_fills_an_upstream_slot() {
     prep.scripted_view = Some(peer_view(1, Vec::new(), BTreeMap::new()));
 
     let (running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Tick);
-    let sends = manager_sends(&running);
-    assert!(sends.iter().any(|msg| matches!(msg, ManagerMessage::AddPeer(peer) if *peer == head)));
-    assert!(!sends.iter().any(|msg| matches!(msg, ManagerMessage::AddPeer(peer) if *peer == dynamic)));
+    let sends = dialer_sends(&running);
+    assert!(sends.iter().any(|msg| matches!(msg, DialerMsg::Dial(peer) if *peer == head)));
+    assert!(!sends.iter().any(|msg| matches!(msg, DialerMsg::Dial(peer) if *peer == dynamic)));
     assert!(ps_state(&running).outbound_peers.contains_key(&other));
 }
 
@@ -450,7 +455,9 @@ fn a_static_hostname_drops_the_previous_socket_when_dns_changes() {
     assert!(sends.iter().any(|msg| matches!(msg, ManagerMessage::ForgetStatic(peer) if *peer == first)));
     assert!(sends.iter().any(|msg| matches!(msg, ManagerMessage::RemovePeer(peer) if *peer == first)));
     assert!(sends.iter().any(|msg| matches!(msg, ManagerMessage::RememberStatic(peer) if *peer == second)));
-    assert!(sends.iter().any(|msg| matches!(msg, ManagerMessage::AddPeer(peer) if *peer == second)));
+    let dials = dialer_sends(&running);
+    assert!(dials.iter().any(|msg| matches!(msg, DialerMsg::Cancel(peer) if *peer == first)));
+    assert!(dials.iter().any(|msg| matches!(msg, DialerMsg::Dial(peer) if *peer == second)));
 }
 
 #[test]
@@ -496,15 +503,14 @@ fn a_banned_static_peer_is_not_dialed() {
     prep.state.cooldowns.cooldown_until.insert(peer, sim_t0() + Duration::from_secs(60));
     far_deadlines(&mut prep.state);
     let (running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Tick);
-    assert!(!manager_sends(&running).iter().any(|msg| matches!(msg, ManagerMessage::AddPeer(_))));
+    assert!(!dialer_sends(&running).iter().any(|msg| matches!(msg, DialerMsg::Dial(_))));
 }
 
 #[test]
 fn initialize_dials_static_peers_and_arms_one_timeout() {
     let prep = test_prep(&["10.0.0.1:1", "10.0.0.2:2"]);
     let (running, _guards, mut logs) = setup(&prep, PeerSelectionMsg::Initialize);
-    let sends = manager_sends(&running);
-    assert_eq!(sends.iter().filter(|msg| matches!(msg, ManagerMessage::AddPeer(_))).count(), 2);
+    assert_eq!(dialer_sends(&running).iter().filter(|msg| matches!(msg, DialerMsg::Dial(_))).count(), 2);
     let delays = timeout_delays(&running);
     assert_eq!(delays.len(), 1);
     assert_eq!(delays[0], Duration::from_secs(1));
@@ -525,8 +531,7 @@ fn refill_after_a_close_dials_the_next_static_peer() {
     prep.scripted_view = Some(peer_view(1, Vec::new(), BTreeMap::new()));
 
     let (running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Tick);
-    let sends = manager_sends(&running);
-    assert_eq!(sends, vec![ManagerMessage::AddPeer(next)]);
+    assert_eq!(dialer_sends(&running), vec![DialerMsg::Dial(next)]);
     assert!(!ps_state(&running).outbound_peers.contains_key(&gone));
 }
 
@@ -574,7 +579,7 @@ fn connect_and_close_between_ticks_resolves_on_the_next_round() {
     let state = ps_state(&running);
     assert!(!state.outbound_peers.contains_key(&gone), "the dial is still in flight");
     assert!(!state.dial_holdoff.contains_key(&PeerCandidate::from(gone)), "a close is not a connect failure");
-    assert_eq!(manager_sends(&running), vec![ManagerMessage::AddPeer(next)]);
+    assert_eq!(dialer_sends(&running), vec![DialerMsg::Dial(next)]);
     assert!(matches!(state.outbound_peers.get(&next), Some(OutboundIntent::Dialing { .. })));
 }
 
@@ -614,7 +619,7 @@ fn an_uninteresting_close_while_dialing_holds_a_static_peer() {
     assert!(!state.bound.contains_key(&host), "the hostname is unbound after the close");
     assert_eq!(state.dial_holdoff.get(&PeerCandidate::from(gone)).copied(), Some(sim_t0() + DIAL_HOLDOFF));
     assert_eq!(state.dial_holdoff.get(&host).copied(), Some(sim_t0() + DIAL_HOLDOFF));
-    assert_eq!(manager_sends(&running), vec![ManagerMessage::AddPeer(next)]);
+    assert_eq!(dialer_sends(&running), vec![DialerMsg::Dial(next)]);
 }
 
 #[test]
@@ -653,7 +658,7 @@ fn an_uninteresting_close_after_adopt_holds_a_static_peer() {
     assert!(!state.bound.contains_key(&host), "the hostname is unbound after the close");
     assert_eq!(state.dial_holdoff.get(&PeerCandidate::from(gone)).copied(), Some(sim_t0() + DIAL_HOLDOFF));
     assert_eq!(state.dial_holdoff.get(&host).copied(), Some(sim_t0() + DIAL_HOLDOFF));
-    assert_eq!(manager_sends(&running), vec![ManagerMessage::AddPeer(next)]);
+    assert_eq!(dialer_sends(&running), vec![DialerMsg::Dial(next)]);
 }
 
 #[test]
@@ -671,6 +676,35 @@ fn dial_with_no_outcome_is_held_off() {
     assert!(state.outbound_peers.is_empty());
     assert!(state.dial_holdoff.contains_key(&PeerCandidate::from(peer)));
     assert!(manager_sends(&running).is_empty());
+}
+
+#[test]
+fn a_dial_handed_over_after_cancel_is_disconnected_by_id() {
+    let peer = TestPrep::peer("5.5.5.6:6");
+    let conn_id = ConnectionId::initial();
+    let mut prep = test_prep(&[]);
+    prep.state.target_upstream_peers = 0;
+    prep.state
+        .outbound_peers
+        .insert(peer, OutboundIntent::Dialing { since: sim_t0(), candidate: PeerCandidate::from(peer) });
+    far_deadlines(&mut prep.state);
+    prep.scripted_view = Some(peer_view(
+        1,
+        vec![view_conn(peer, conn_id, ConnectionDirection::Outbound, MiniProtocolUse::Diffusion)],
+        BTreeMap::new(),
+    ));
+
+    let (running, _guards, _logs) = crate::stages::peer_selection::test_setup::setup_preload(
+        &prep,
+        [PeerSelectionMsg::adversarial(peer), PeerSelectionMsg::Tick],
+    );
+    assert!(dialer_sends(&running).iter().any(|msg| matches!(msg, DialerMsg::Cancel(p) if *p == peer)));
+    assert!(manager_sends(&running).iter().any(|msg| matches!(msg, ManagerMessage::RemovePeer(p) if *p == peer)));
+    assert!(
+        manager_sends(&running)
+            .iter()
+            .any(|msg| matches!(msg, ManagerMessage::Disconnect(p, id) if *p == peer && *id == conn_id))
+    );
 }
 
 #[test]
@@ -910,7 +944,7 @@ fn a_share_result_with_new_candidates_dials_on_the_next_round() {
     prep.learned_share = Some((donor, std::net::SocketAddr::from(learned)));
 
     let (running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Tick);
-    assert_eq!(manager_sends(&running), vec![ManagerMessage::AddPeer(learned)]);
+    assert_eq!(dialer_sends(&running), vec![DialerMsg::Dial(learned)]);
 }
 
 fn set_local_uses(running: &SimulationRunning) -> Vec<(Peer, MiniProtocolUse)> {
@@ -1010,7 +1044,7 @@ fn an_idle_close_holds_a_static_peer_for_two_seconds() {
     let (running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Tick);
     let state = ps_state(&running);
     assert_eq!(state.dial_holdoff.get(&PeerCandidate::from(peer)).copied(), Some(sim_t0() + DIAL_HOLDOFF));
-    assert!(!manager_sends(&running).iter().any(|msg| matches!(msg, ManagerMessage::AddPeer(_))));
+    assert!(!dialer_sends(&running).iter().any(|msg| matches!(msg, DialerMsg::Dial(_))));
 }
 
 fn relay() -> PeerCandidate {
@@ -1035,7 +1069,7 @@ fn a_resolved_name_dials_when_the_peer_is_free() {
 
     let (running, _guards, _logs) = setup(&prep, resolved(name.clone(), peer));
     let state = ps_state(&running);
-    assert_eq!(manager_sends(&running), vec![ManagerMessage::AddPeer(peer)]);
+    assert_eq!(dialer_sends(&running), vec![DialerMsg::Dial(peer)]);
     assert_eq!(state.bound.get(&name).copied(), Some(peer));
     assert!(state.dial_holdoff.is_empty());
     assert_eq!(counted_external::<crate::performance::NoteDialEffect>(&running), 1);
@@ -1055,7 +1089,7 @@ fn a_ledger_hostname_with_a_duplex_inbound_uses_that_connection() {
 
     let (running, _guards, _logs) = setup(&prep, resolved(name.clone(), peer));
     let state = ps_state(&running);
-    assert!(!manager_sends(&running).iter().any(|msg| matches!(msg, ManagerMessage::AddPeer(_))));
+    assert!(!dialer_sends(&running).iter().any(|msg| matches!(msg, DialerMsg::Dial(_))));
     assert_eq!(set_local_uses(&running), vec![(peer, MiniProtocolUse::Diffusion)]);
     assert_eq!(state.bound.get(&name).copied(), Some(peer));
     assert_eq!(wanted_any(&state, peer), MiniProtocolUse::Diffusion);
@@ -1075,9 +1109,7 @@ fn a_ledger_hostname_with_a_one_way_inbound_is_dialed() {
     prep.state.inbound_peers.insert(peer, DesiredBearer::adopt(&inbound, MiniProtocolUse::None));
 
     let (running, _guards, _logs) = setup(&prep, resolved(name.clone(), peer));
-    assert!(
-        manager_sends(&running).iter().any(|msg| matches!(msg, ManagerMessage::AddPeer(dialed) if *dialed == peer))
-    );
+    assert!(dialer_sends(&running).iter().any(|msg| matches!(msg, DialerMsg::Dial(dialed) if *dialed == peer)));
 }
 
 #[test]
@@ -1096,7 +1128,7 @@ fn a_demoted_duplex_inbound_parks_the_resolved_name() {
 
     let (running, _guards, _logs) = setup(&prep, resolved(name.clone(), peer));
     let state = ps_state(&running);
-    assert!(!manager_sends(&running).iter().any(|msg| matches!(msg, ManagerMessage::AddPeer(_))));
+    assert!(!dialer_sends(&running).iter().any(|msg| matches!(msg, DialerMsg::Dial(_))));
     assert!(set_local_uses(&running).is_empty());
     assert!(state.bound.is_empty());
     assert_eq!(state.dial_holdoff.get(&name).copied(), Some(until));
@@ -1170,7 +1202,7 @@ fn a_static_hostname_with_a_duplex_inbound_is_not_dialed_again() {
         }),
     );
     let state = ps_state(&running);
-    assert!(!manager_sends(&running).iter().any(|msg| matches!(msg, ManagerMessage::AddPeer(_))));
+    assert!(!dialer_sends(&running).iter().any(|msg| matches!(msg, DialerMsg::Dial(_))));
     assert_eq!(set_local_uses(&running), vec![(peer, MiniProtocolUse::Diffusion)]);
     assert_eq!(state.bound.get(&name).copied(), Some(peer));
     assert_eq!(wanted_any(&state, peer), MiniProtocolUse::Diffusion);
@@ -1300,7 +1332,7 @@ fn a_ledger_candidate_write_dials_on_the_next_round() {
     prep.ledger_write = Some(BTreeSet::from([PeerCandidate::from(peer)]));
 
     let (running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Tick);
-    assert_eq!(manager_sends(&running), vec![ManagerMessage::AddPeer(peer)]);
+    assert_eq!(dialer_sends(&running), vec![DialerMsg::Dial(peer)]);
 }
 
 #[test]
@@ -1362,7 +1394,7 @@ fn a_repeated_close_leaves_the_refill_dial_in_flight() {
         "the refill survives a repeated close: {:?}",
         state.outbound_peers.get(&peer)
     );
-    assert_eq!(manager_sends(&running), vec![ManagerMessage::AddPeer(peer)]);
+    assert_eq!(dialer_sends(&running), vec![DialerMsg::Dial(peer)]);
 }
 
 #[test]
@@ -1469,7 +1501,7 @@ fn an_uninteresting_inbound_close_holds_the_peer_off() {
     let state = ps_state(&running);
     assert!(!state.inbound_peers.contains_key(&peer));
     assert_eq!(state.dial_holdoff.get(&PeerCandidate::from(peer)).copied(), Some(sim_t0() + UNINTERESTING_RETRY));
-    assert_eq!(manager_sends(&running), vec![ManagerMessage::AddPeer(next)]);
+    assert_eq!(dialer_sends(&running), vec![DialerMsg::Dial(next)]);
 }
 
 #[test]
