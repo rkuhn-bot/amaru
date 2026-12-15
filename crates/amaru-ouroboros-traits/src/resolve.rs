@@ -38,12 +38,24 @@ pub const NON_SRV_PRIORITY: u16 = 0;
 
 /// Why a lookup produced no dialable address.
 ///
+/// [`LookupClass::NxDomain`] and [`LookupClass::Other`] keep the previous
+/// addresses. [`LookupClass::NoData`] is an empty `NOERROR` and clears them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum LookupClass {
+    NxDomain,
+    NoData,
+    Other,
+}
+
+/// Why a lookup produced no dialable address.
+///
 /// `candidate` is the string recorded on `RESOLVE_FAILED`. A host lookup uses
 /// `host:port`. An SRV lookup uses the CIP-0155 query name.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LookupFailure {
     pub candidate: String,
     pub reason: String,
+    pub class: LookupClass,
 }
 
 /// One name lookup.
@@ -81,10 +93,21 @@ impl LookupResult {
     pub fn failed(candidate: impl Into<String>, reason: impl Into<String>) -> Self {
         Self {
             alternatives: Vec::new(),
-            failure: Some(LookupFailure { candidate: candidate.into(), reason: reason.into() }),
+            failure: Some(LookupFailure {
+                candidate: candidate.into(),
+                reason: reason.into(),
+                class: LookupClass::Other,
+            }),
             ttl: None,
             record_ttls: Vec::new(),
         }
+    }
+
+    pub fn with_class(mut self, class: LookupClass) -> Self {
+        if let Some(failure) = self.failure.as_mut() {
+            failure.class = class;
+        }
+        self
     }
 
     pub fn with_ttl(mut self, ttl: Duration) -> Self {

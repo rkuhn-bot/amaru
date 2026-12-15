@@ -317,6 +317,8 @@ fn a_banned_static_hostname_is_not_resolved_again() {
             candidate: name.clone(),
             origin: crate::performance::PeerSource::Static,
             peer: Some(peer),
+            failure: None,
+            recheck_after: None,
         }),
     );
     let state = ps_state(&running);
@@ -447,11 +449,15 @@ fn a_static_hostname_drops_the_previous_socket_when_dns_changes() {
                 candidate: name.clone(),
                 origin: crate::performance::PeerSource::Static,
                 peer: Some(first),
+                failure: None,
+                recheck_after: None,
             }),
             PeerSelectionMsg::Resolved(ResolvePeerCandidateResult {
                 candidate: name.clone(),
                 origin: crate::performance::PeerSource::Static,
                 peer: Some(second),
+                failure: None,
+                recheck_after: None,
             }),
         ],
     );
@@ -492,11 +498,15 @@ fn a_configured_socket_stays_when_a_hostname_moves_off_it() {
                 candidate: name.clone(),
                 origin: crate::performance::PeerSource::Static,
                 peer: Some(listed),
+                failure: None,
+                recheck_after: None,
             }),
             PeerSelectionMsg::Resolved(ResolvePeerCandidateResult {
                 candidate: name.clone(),
                 origin: crate::performance::PeerSource::Static,
                 peer: Some(moved),
+                failure: None,
+                recheck_after: None,
             }),
         ],
     );
@@ -537,6 +547,8 @@ fn a_shared_socket_stays_when_one_static_name_moves() {
             candidate: host_a.clone(),
             origin: crate::performance::PeerSource::Static,
             peer: Some(moved),
+            failure: None,
+            recheck_after: None,
         })],
     );
 
@@ -582,6 +594,8 @@ fn a_moved_static_name_lowers_the_old_socket_before_disconnect() {
             candidate: name.clone(),
             origin: crate::performance::PeerSource::Static,
             peer: Some(moved),
+            failure: None,
+            recheck_after: None,
         })],
     );
 
@@ -637,6 +651,8 @@ fn a_retired_duplex_inbound_is_not_promoted_again() {
             candidate: name.clone(),
             origin: crate::performance::PeerSource::Static,
             peer: Some(moved),
+            failure: None,
+            recheck_after: None,
         })],
     );
 
@@ -690,6 +706,8 @@ fn a_retired_inbound_stays_lowered_when_the_outbound_leaves() {
             candidate: name.clone(),
             origin: crate::performance::PeerSource::Static,
             peer: Some(moved),
+            failure: None,
+            recheck_after: None,
         })],
     );
     // The outbound is not in the view, so the next round drops it. The inbound is still stopping.
@@ -704,6 +722,82 @@ fn a_retired_inbound_stays_lowered_when_the_outbound_leaves() {
     assert_eq!(state.inbound_peers.get(&old).expect("inbound kept").wanted, MiniProtocolUse::None);
     assert!(state.demoted_until.contains_key(&old));
     assert!(!state.outbound_peers.contains_key(&old));
+}
+
+#[test]
+fn an_empty_static_answer_drops_the_socket() {
+    let name = PeerCandidate::host("host-a.example".parse().unwrap(), 3001);
+    let peer = TestPrep::peer("9.9.9.9:9");
+    let conn_id = ConnectionId::initial();
+    let mut prep = test_prep(&[]);
+    prep.extra_static.insert(name.clone());
+    prep.state.target_upstream_peers = 0;
+    far_deadlines(&mut prep.state);
+    prep.state.bound.insert(name.clone(), peer);
+    prep.state
+        .outbound_peers
+        .insert(peer, connected(peer, conn_id, MiniProtocolUse::Diffusion, MiniProtocolUse::Diffusion));
+
+    let (running, _guards, _logs) = crate::stages::peer_selection::test_setup::setup_preload(
+        &prep,
+        [PeerSelectionMsg::Resolved(ResolvePeerCandidateResult {
+            candidate: name.clone(),
+            origin: crate::performance::PeerSource::Static,
+            peer: None,
+            failure: Some(amaru_ouroboros::LookupClass::NoData),
+            recheck_after: Some(Duration::from_secs(60)),
+        })],
+    );
+
+    let state = ps_state(&running);
+    assert!(!state.bound.contains_key(&name));
+    assert!(state.static_monitored.contains(&name));
+    match state.outbound_peers.get(&peer) {
+        Some(OutboundIntent::Connected(bearer)) => assert_eq!(bearer.wanted, MiniProtocolUse::None),
+        other => panic!("old socket lowered, got {other:?}"),
+    }
+    let sends = manager_sends(&running);
+    assert!(sends.iter().any(|msg| matches!(msg, ManagerMessage::ForgetStatic(forgotten) if *forgotten == peer)));
+    assert!(sends.iter().any(|msg| matches!(
+        msg,
+        ManagerMessage::SetLocalUse { peer: lowered, local_use, .. }
+            if *lowered == peer && *local_use == MiniProtocolUse::None
+    )));
+    assert!(!sends.iter().any(|msg| matches!(msg, ManagerMessage::Disconnect(_, _))));
+}
+
+#[test]
+fn a_failed_static_lookup_keeps_the_socket() {
+    let name = PeerCandidate::host("host-a.example".parse().unwrap(), 3001);
+    let peer = TestPrep::peer("9.9.9.9:9");
+    let conn_id = ConnectionId::initial();
+    let mut prep = test_prep(&[]);
+    prep.extra_static.insert(name.clone());
+    prep.state.target_upstream_peers = 0;
+    far_deadlines(&mut prep.state);
+    prep.state.bound.insert(name.clone(), peer);
+    prep.state
+        .outbound_peers
+        .insert(peer, connected(peer, conn_id, MiniProtocolUse::Diffusion, MiniProtocolUse::Diffusion));
+
+    let (running, _guards, _logs) = crate::stages::peer_selection::test_setup::setup_preload(
+        &prep,
+        [PeerSelectionMsg::Resolved(ResolvePeerCandidateResult {
+            candidate: name.clone(),
+            origin: crate::performance::PeerSource::Static,
+            peer: None,
+            failure: Some(amaru_ouroboros::LookupClass::Other),
+            recheck_after: Some(Duration::from_secs(60)),
+        })],
+    );
+
+    let state = ps_state(&running);
+    assert_eq!(state.bound.get(&name).copied(), Some(peer));
+    assert!(matches!(state.outbound_peers.get(&peer), Some(OutboundIntent::Connected(_))));
+    assert!(state.static_monitored.contains(&name));
+    let sends = manager_sends(&running);
+    assert!(!sends.iter().any(|msg| matches!(msg, ManagerMessage::ForgetStatic(_))));
+    assert!(!sends.iter().any(|msg| matches!(msg, ManagerMessage::Disconnect(_, _))));
 }
 
 #[test]
@@ -1330,6 +1424,8 @@ fn resolved(candidate: PeerCandidate, peer: Peer) -> PeerSelectionMsg {
         candidate,
         origin: crate::performance::PeerSource::Ledger,
         peer: Some(peer),
+        failure: None,
+        recheck_after: None,
     })
 }
 
@@ -1772,6 +1868,8 @@ fn a_static_hostname_with_a_duplex_inbound_is_not_dialed_again() {
             candidate: name.clone(),
             origin: crate::performance::PeerSource::Static,
             peer: Some(peer),
+            failure: None,
+            recheck_after: None,
         }),
     );
     let state = ps_state(&running);
