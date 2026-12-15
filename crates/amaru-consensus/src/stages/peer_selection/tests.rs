@@ -1533,12 +1533,7 @@ fn a_demoted_diffusion_bearer_stays_until_local_use_is_none() {
     }
 
     let performance = running.resources().get::<ResourcePerformance>().expect("performance").clone();
-    performance.record_local_use_applied(
-        PeerCandidate::from(peer),
-        conn_id,
-        MiniProtocolUse::None,
-        observed_now(),
-    );
+    performance.record_local_use_applied(PeerCandidate::from(peer), conn_id, MiniProtocolUse::None, observed_now());
     // The query is behind the record on the same worker, so the view has the new use.
     prep.rt.block_on(performance.remote_use(conn_id));
     drive_until(&mut running, past + Duration::from_secs(1));
