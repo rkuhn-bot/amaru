@@ -96,7 +96,7 @@ fn adopt(conn: &ViewConnection, wanted: MiniProtocolUse) -> DesiredBearer {
 }
 
 fn socket_dial(peer: Peer) -> DialerMsg {
-    DialerMsg::Dial { id: amaru_protocols::dialer::DialId::new(1), peer }
+    DialerMsg::Dial { id: amaru_protocols::dialer::DialId::new(1), peer, alternatives: Vec::new() }
 }
 
 fn connected(peer: Peer, conn_id: ConnectionId, wanted: MiniProtocolUse, applied: MiniProtocolUse) -> OutboundIntent {
@@ -1189,6 +1189,81 @@ fn a_failed_dial_is_matched_by_its_id() {
 }
 
 #[test]
+fn a_resolved_name_dials_every_address_in_order() {
+    let head = TestPrep::peer("9.9.9.9:9");
+    let other = TestPrep::peer("8.8.8.8:8");
+    let name = relay();
+    let mut prep = test_prep(&[]);
+    prep.state.target_upstream_peers = 1;
+    far_deadlines(&mut prep.state);
+    prep.resolutions.insert(name.clone(), vec![(NON_SRV_PRIORITY, head), (NON_SRV_PRIORITY, other)]);
+
+    let (running, _guards, _logs) = setup(&prep, resolved(name, head));
+    assert_eq!(
+        dialer_sends(&running),
+        vec![DialerMsg::Dial { id: amaru_protocols::dialer::DialId::new(1), peer: head, alternatives: vec![other] }]
+    );
+}
+
+#[test]
+fn a_peer_is_forgotten_after_five_failed_dials() {
+    let peer = TestPrep::peer("10.0.0.1:1");
+    let mut prep = test_prep(&[]);
+    prep.state.target_upstream_peers = 0;
+    far_deadlines(&mut prep.state);
+    prep.state.dial_failures.insert(peer, 4);
+    prep.state.outbound_peers.insert(
+        peer,
+        OutboundIntent::Dialing {
+            id: amaru_protocols::dialer::DialId::new(3),
+            conn: None,
+            since: sim_t0(),
+            candidate: PeerCandidate::from(peer),
+        },
+    );
+
+    let (running, _guards, _logs) = crate::stages::peer_selection::test_setup::setup_preload(
+        &prep,
+        [PeerSelectionMsg::DialReported(amaru_protocols::dialer::DialReport::Failed {
+            id: amaru_protocols::dialer::DialId::new(3),
+        })],
+    );
+    let state = ps_state(&running);
+    assert!(state.forgotten.contains(&peer));
+    assert!(!state.outbound_peers.contains_key(&peer));
+    assert!(!state.dial_holdoff.contains_key(&PeerCandidate::from(peer)));
+}
+
+#[test]
+fn a_configured_peer_is_not_forgotten_after_five_failed_dials() {
+    let peer = TestPrep::peer("10.0.0.1:1");
+    let mut prep = test_prep(&["10.0.0.1:1"]);
+    prep.state.target_upstream_peers = 0;
+    far_deadlines(&mut prep.state);
+    prep.state.dial_failures.insert(peer, 4);
+    prep.state.outbound_peers.insert(
+        peer,
+        OutboundIntent::Dialing {
+            id: amaru_protocols::dialer::DialId::new(3),
+            conn: None,
+            since: sim_t0(),
+            candidate: PeerCandidate::from(peer),
+        },
+    );
+
+    let (running, _guards, _logs) = crate::stages::peer_selection::test_setup::setup_preload(
+        &prep,
+        [PeerSelectionMsg::DialReported(amaru_protocols::dialer::DialReport::Failed {
+            id: amaru_protocols::dialer::DialId::new(3),
+        })],
+    );
+    let state = ps_state(&running);
+    let hold = failed_dial_hold(5, [0x42; 32]);
+    assert!(!state.forgotten.contains(&peer));
+    assert_eq!(state.dial_holdoff.get(&PeerCandidate::from(peer)).copied(), Some(sim_t0() + hold));
+}
+
+#[test]
 fn a_banned_static_peer_is_not_dialed() {
     let peer = TestPrep::peer("10.0.0.1:1");
     let mut prep = test_prep(&["10.0.0.1:1"]);
@@ -1861,7 +1936,10 @@ fn a_resolved_name_dials_when_the_peer_is_free() {
 
     let (running, _guards, mut logs) = setup(&prep, resolved(name.clone(), peer));
     let state = ps_state(&running);
-    assert_eq!(dialer_sends(&running), vec![DialerMsg::Dial { id: amaru_protocols::dialer::DialId::new(1), peer }]);
+    assert_eq!(
+        dialer_sends(&running),
+        vec![DialerMsg::Dial { id: amaru_protocols::dialer::DialId::new(1), peer, alternatives: Vec::new() }]
+    );
     assert!(matches!(
         state.outbound_peers.get(&peer),
         Some(OutboundIntent::Dialing { candidate, .. }) if candidate == &name
@@ -2197,10 +2275,11 @@ fn a_failed_dial_holds_off_and_the_refill_survives_a_stale_close() {
         })],
     );
     let state = ps_state(&running);
+    let hold = failed_dial_hold(1, [0x42; 32]);
     assert!(state.outbound_peers.is_empty(), "the failure holds the refill: {:?}", state.outbound_peers);
-    assert_eq!(state.dial_holdoff.get(&PeerCandidate::from(peer)).copied(), Some(sim_t0() + DIAL_HOLDOFF));
+    assert_eq!(state.dial_holdoff.get(&PeerCandidate::from(peer)).copied(), Some(sim_t0() + hold));
 
-    drive_until(&mut running, sim_t0() + DIAL_HOLDOFF + Duration::from_millis(1));
+    drive_until(&mut running, sim_t0() + hold + Duration::from_millis(1));
     let state = ps_state(&running);
     assert!(
         matches!(state.outbound_peers.get(&peer), Some(OutboundIntent::Dialing { .. })),

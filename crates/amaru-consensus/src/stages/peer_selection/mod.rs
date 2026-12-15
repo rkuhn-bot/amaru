@@ -77,6 +77,20 @@ pub(crate) const UNINTERESTING_RETRY: Duration = Duration::from_secs(120);
 /// A configured peer also waits this long after any close, so the same round does not redial it.
 /// Starting a dial or adopting it does not set this hold-off. An ordinary close of a dynamic peer clears it.
 const DIAL_HOLDOFF: Duration = Duration::from_secs(2);
+/// A peer that is not configured is not dialled again after this many failed dials.
+const DIAL_FORGET_AFTER: u32 = 5;
+
+/// Backoff after a dial whose every address failed.
+///
+/// `5 · 2^min(n−1, 5)` seconds, then a ±2s offset taken from `seed`. The first failure
+/// waits about five seconds. The sixth and later wait about 160 seconds.
+fn failed_dial_hold(failures: u32, seed: [u8; 32]) -> Duration {
+    let exp = u32::min(failures.saturating_sub(1), 5);
+    let base_ms = 5_000u64.saturating_mul(1u64 << exp);
+    let draw = u64::from(u16::from_le_bytes([seed[0], seed[1]])) % 4_001;
+    let signed = draw as i64 - 2_000;
+    Duration::from_millis((base_ms as i64 + signed).max(0) as u64)
+}
 /// Upper bound on how often the timeout fires when nothing is due sooner.
 const TICK_INTERVAL: Duration = Duration::from_secs(1);
 /// Resend `Disconnect` after this many full rounds since the last send.
@@ -161,11 +175,12 @@ impl SendBudget {
         dialer: &StageRef<DialerMsg>,
         id: amaru_protocols::dialer::DialId,
         peer: Peer,
+        alternatives: Vec<Peer>,
     ) -> bool {
         if self.left == 0 {
             return false;
         }
-        eff.send(dialer, DialerMsg::Dial { id, peer }).await;
+        eff.send(dialer, DialerMsg::Dial { id, peer, alternatives }).await;
         self.left -= 1;
         true
     }
@@ -330,6 +345,13 @@ pub struct PeerSelection {
     resolver_monitor: StageRef<crate::stages::resolver_reload::ResolverReloadMsg>,
     /// Static names whose next lookup is already scheduled on `resolver_monitor`.
     static_monitored: BTreeSet<PeerCandidate>,
+    /// Failed dials of a peer. A success clears the count. Five failures forget a peer that
+    /// is not configured.
+    #[serde(default)]
+    dial_failures: BTreeMap<Peer, u32>,
+    /// Peers that failed five dials and are not configured. Selection does not dial them again.
+    #[serde(default)]
+    forgotten: BTreeSet<Peer>,
 }
 
 impl PartialEq for PeerSelection {
@@ -358,6 +380,8 @@ impl PartialEq for PeerSelection {
             && self.resolver_monitor == other.resolver_monitor
             && self.static_monitored == other.static_monitored
             && self.next_dial_id == other.next_dial_id
+            && self.dial_failures == other.dial_failures
+            && self.forgotten == other.forgotten
     }
 }
 
@@ -432,6 +456,8 @@ impl PeerSelection {
             resolver_monitor: StageRef::blackhole(),
             static_monitored: BTreeSet::new(),
             next_dial_id: 1,
+            dial_failures: BTreeMap::new(),
+            forgotten: BTreeSet::new(),
         }
     }
 
@@ -521,10 +547,15 @@ impl PeerSelection {
     ) -> bool {
         // The dialer stores only the peer. Selection keeps the candidate an open connect
         // was made for.
+        if self.forgotten.contains(&peer) {
+            return false;
+        }
+        let listed = eff.external(QueryAlternativesEffect::new(candidate.clone())).await.alternatives;
+        let alternatives: Vec<Peer> = listed.into_iter().map(|(_, addr)| addr).filter(|addr| *addr != peer).collect();
         let recorded = candidate.clone();
         let dialer = self.dialer.clone();
         let id = self.mint_dial_id();
-        if !budget.send_dial(eff, &dialer, id, peer).await {
+        if !budget.send_dial(eff, &dialer, id, peer, alternatives).await {
             return false;
         }
         eff.external(Performance::note_dial(origin, candidate.clone(), PeerCandidate::from(peer), now)).await;
@@ -556,7 +587,7 @@ impl PeerSelection {
     ) {
         use amaru_protocols::dialer::DialReport;
         let (id, established) = match report {
-            DialReport::Established { id, conn_id } => (id, Some(conn_id)),
+            DialReport::Established { id, peer, conn_id } => (id, Some((peer, conn_id))),
             DialReport::Failed { id } => (id, None),
             DialReport::Dropped { id } => {
                 if let Some(peer) = self.peer_for_dial(id) {
@@ -571,9 +602,20 @@ impl PeerSelection {
             }
         };
         let Some(peer) = self.peer_for_dial(id) else { return };
-        if let Some(conn_id) = established {
+        if let Some((connected, conn_id)) = established {
+            self.dial_failures.remove(&peer);
             if let Some(OutboundIntent::Dialing { conn, .. }) = self.outbound_peers.get_mut(&peer) {
                 *conn = Some(conn_id);
+            }
+            if connected != peer
+                && let Some(intent) = self.outbound_peers.remove(&peer)
+            {
+                self.outbound_peers.insert(connected, intent);
+                for bound in self.bound.values_mut() {
+                    if *bound == peer {
+                        *bound = connected;
+                    }
+                }
             }
             return;
         }
@@ -587,9 +629,21 @@ impl PeerSelection {
             }
         };
         let now = eff.clock().await;
+        let static_peer = self.is_static_peer(&peer, eff).await;
         let names = self.related_candidates(peer, eff).await;
         self.unbind_peer(&peer);
-        self.hold_dial_many(peer, names.into_iter().chain(std::iter::once(candidate)), now, DIAL_HOLDOFF);
+        let failures = {
+            let count = self.dial_failures.entry(peer).or_insert(0);
+            *count = count.saturating_add(1);
+            *count
+        };
+        if failures >= DIAL_FORGET_AFTER && !static_peer {
+            self.forgotten.insert(peer);
+            return;
+        }
+        let seed: [u8; 32] = eff.external(GenerateRandomSeed).await;
+        let hold = failed_dial_hold(failures, seed);
+        self.hold_dial_many(peer, names.into_iter().chain(std::iter::once(candidate)), now, hold);
     }
 
     /// Hold `peer` and `also` until `now + hold`. A later call keeps the further deadline.
@@ -969,6 +1023,7 @@ impl PeerSelection {
         excluded.extend(self.failure_deadlines(eff).await.into_keys());
         self.dial_holdoff.retain(|_, until| *until > now);
         excluded.extend(self.dial_holdoff.keys().cloned());
+        excluded.extend(self.forgotten.iter().copied().map(PeerCandidate::from));
         excluded.extend(self.static_candidates.iter().cloned());
         for (candidate, peer) in &self.bound {
             if self.static_candidates.contains(candidate) {
@@ -1897,7 +1952,7 @@ pub async fn stage(mut state: PeerSelection, msg: PeerSelectionMsg, eff: Effects
                 info!(protocols::peer_selection::peer::ADDED, peer, candidate = candidate.clone(), was_banned);
                 let now = eff.clock().await;
                 let id = state.mint_dial_id();
-                eff.send(&state.dialer, DialerMsg::Dial { id, peer }).await;
+                eff.send(&state.dialer, DialerMsg::Dial { id, peer, alternatives: Vec::new() }).await;
                 state.outbound_peers.insert(peer, OutboundIntent::Dialing { id, since: now, candidate, conn: None });
             } else {
                 info!(protocols::peer_selection::peer::ADD_SKIPPED, peer, reason = "already_added");
