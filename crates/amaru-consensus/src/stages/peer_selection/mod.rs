@@ -35,7 +35,12 @@ use std::{
 use amaru_kernel::{BlockHeight, Peer, PeerCandidate};
 use amaru_observability::{CarriedHeader, Instrument, TraceContext, debug, debug_span, info, trace, warn};
 use amaru_ouroboros::{ConnectionDirection, ConnectionId, ObservedAt};
-use amaru_protocols::{connection::MiniProtocolUse, dialer::DialerMsg, manager::ManagerMessage};
+use amaru_protocols::{
+    connection::MiniProtocolUse,
+    dialer::DialerMsg,
+    manager::ManagerMessage,
+    network_effects::{Network, NetworkOps},
+};
 use amaru_pure_stage::{Effects, Instant, StageRef};
 
 mod static_peers;
@@ -70,6 +75,14 @@ pub(crate) const UNINTERESTING_RETRY: Duration = Duration::from_secs(120);
 const DIAL_HOLDOFF: Duration = Duration::from_secs(2);
 /// Upper bound on how often the timeout fires when nothing is due sooner.
 const TICK_INTERVAL: Duration = Duration::from_secs(1);
+/// Resend `Disconnect` after this many full rounds since the last send.
+const DISCONNECT_RETRY_ROUNDS: u64 = 3;
+/// Resend `Disconnect` when the last send is at least this old.
+const DISCONNECT_RETRY_AFTER: Duration = Duration::from_secs(5);
+/// Reset the connection after this many `Disconnect` sends.
+const DISCONNECT_RESET_AFTER_ATTEMPTS: u8 = 3;
+/// Reset the connection when the first `Disconnect` is at least this old.
+const DISCONNECT_RESET_AFTER: Duration = Duration::from_secs(15);
 /// A full round runs at least this often, even when the view is unchanged.
 const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 /// How often one bounded retention batch is enqueued.
@@ -129,6 +142,15 @@ impl SendBudget {
             return false;
         }
         eff.send(dialer, DialerMsg::Dial(peer)).await;
+        self.left -= 1;
+        true
+    }
+
+    /// Take one send slot without sending. A reset uses the same budget as a manager command.
+    fn reserve(&mut self) -> bool {
+        if self.left == 0 {
+            return false;
+        }
         self.left -= 1;
         true
     }
@@ -205,6 +227,21 @@ struct CarriedDial {
     inbound: ConnectionId,
 }
 
+/// One `Disconnect` for a connection that is still in the view.
+///
+/// `sent_round` is [`PeerSelection::disconnect_round`] of the round that sent it. A later
+/// round resends after [`DISCONNECT_RETRY_ROUNDS`] rounds or [`DISCONNECT_RETRY_AFTER`], and
+/// resets once after [`DISCONNECT_RESET_AFTER_ATTEMPTS`] sends or [`DISCONNECT_RESET_AFTER`].
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+struct DisconnectAttempt {
+    peer: Peer,
+    first_sent: Instant,
+    attempts: u8,
+    last_sent: Instant,
+    sent_round: u64,
+    reset_sent: bool,
+}
+
 /// Peer selection stage for the Amaru consensus node.
 ///
 /// Outbound candidate sources and the admin peer-mix formula live in the performance resource.
@@ -238,8 +275,10 @@ pub struct PeerSelection {
     /// Latest close instant already applied for a peer. A later view that repeats that close does
     /// not cancel a dial started afterwards; only a strictly newer close does.
     applied_close: BTreeMap<Peer, Instant>,
-    /// Cooling bearers whose `Disconnect` was sent and that are still in the latest view.
-    disconnect_sent: BTreeSet<ConnectionId>,
+    /// `Disconnect` attempts for connections still in the latest view.
+    disconnect_sent: BTreeMap<ConnectionId, DisconnectAttempt>,
+    /// Full rounds so far. A lost `Disconnect` is counted from this, not from a timer per connection.
+    disconnect_round: u64,
     /// Next churn. `None` until [`PeerSelectionMsg::Initialize`].
     next_churn_at: Option<Instant>,
     /// Peers demoted from Using that must not be re-promoted until this instant.
@@ -272,6 +311,7 @@ impl PartialEq for PeerSelection {
             && self.dial_holdoff == other.dial_holdoff
             && self.applied_close == other.applied_close
             && self.disconnect_sent == other.disconnect_sent
+            && self.disconnect_round == other.disconnect_round
             && self.next_churn_at == other.next_churn_at
             && self.demoted_until == other.demoted_until
             && self.seen_generation == other.seen_generation
@@ -340,7 +380,8 @@ impl PeerSelection {
             bound: BTreeMap::new(),
             dial_holdoff: BTreeMap::new(),
             applied_close: BTreeMap::new(),
-            disconnect_sent: BTreeSet::new(),
+            disconnect_sent: BTreeMap::new(),
+            disconnect_round: 0,
             next_churn_at: None,
             demoted_until: BTreeMap::new(),
             seen_generation: 0,
@@ -1039,7 +1080,7 @@ impl PeerSelection {
         let mut deferred = false;
         self.expire_lost_dials(Some(view), now, eff).await;
         let live: BTreeSet<ConnectionId> = view.connections.iter().map(|conn| conn.conn_id).collect();
-        self.disconnect_sent.retain(|id| live.contains(id));
+        self.disconnect_sent.retain(|id, _| live.contains(id));
         let dropped_in: Vec<(Peer, ConnectionId, PeerCandidate)> = self
             .inbound_peers
             .iter()
@@ -1098,12 +1139,12 @@ impl PeerSelection {
         for conn in &view.connections {
             let peer = viewed_peer(&conn.peer);
             if self.cooldowns.is_cooling(&peer) {
-                if self.disconnect_sent.contains(&conn.conn_id) {
+                if self.disconnect_sent.contains_key(&conn.conn_id) {
                     continue;
                 }
                 let manager = self.manager.clone();
                 if budget.send(eff, &manager, ManagerMessage::Disconnect(peer, conn.conn_id)).await {
-                    self.disconnect_sent.insert(conn.conn_id);
+                    self.note_disconnect(conn.conn_id, peer, now);
                     self.drop_bearer(peer, conn.conn_id);
                 } else {
                     deferred = true;
@@ -1173,7 +1214,7 @@ impl PeerSelection {
     ///
     /// Used when this round has no fresh view. [`Self::reconcile`] covers ids the view shows,
     /// including one that arrives after the ban.
-    async fn disconnect_cooling(&mut self, eff: &Effects<PeerSelectionMsg>, budget: &mut SendBudget) {
+    async fn disconnect_cooling(&mut self, now: Instant, eff: &Effects<PeerSelectionMsg>, budget: &mut SendBudget) {
         let mut bearers = Vec::new();
         for (peer, bearer) in &self.inbound_peers {
             if self.cooldowns.is_cooling(peer) {
@@ -1189,16 +1230,79 @@ impl PeerSelection {
         }
         bearers.sort_by_key(|(_, conn_id)| *conn_id);
         for (peer, conn_id) in bearers {
-            if self.disconnect_sent.contains(&conn_id) {
+            if self.disconnect_sent.contains_key(&conn_id) {
                 self.drop_bearer(peer, conn_id);
                 continue;
             }
             let manager = self.manager.clone();
             if budget.send(eff, &manager, ManagerMessage::Disconnect(peer, conn_id)).await {
-                self.disconnect_sent.insert(conn_id);
+                self.note_disconnect(conn_id, peer, now);
                 self.drop_bearer(peer, conn_id);
             }
         }
+    }
+
+    fn note_disconnect(&mut self, conn_id: ConnectionId, peer: Peer, now: Instant) {
+        self.disconnect_sent.insert(
+            conn_id,
+            DisconnectAttempt {
+                peer,
+                first_sent: now,
+                attempts: 1,
+                last_sent: now,
+                sent_round: self.disconnect_round,
+                reset_sent: false,
+            },
+        );
+    }
+
+    /// Resend or reset a `Disconnect` that is still outstanding.
+    ///
+    /// A send the budget cannot carry is left as it was, so it is not an attempt.
+    /// The reset is issued once; the entry stays until the id leaves the view.
+    async fn follow_up_disconnects(&mut self, now: Instant, eff: &Effects<PeerSelectionMsg>, budget: &mut SendBudget) {
+        let round = self.disconnect_round;
+        let outstanding: Vec<ConnectionId> = self
+            .disconnect_sent
+            .iter()
+            .filter(|(_, attempt)| !attempt.reset_sent)
+            .map(|(conn_id, _)| *conn_id)
+            .collect();
+        for conn_id in outstanding {
+            let Some(attempt) = self.disconnect_sent.get(&conn_id).cloned() else {
+                continue;
+            };
+            if attempt.attempts >= DISCONNECT_RESET_AFTER_ATTEMPTS || now >= attempt.first_sent + DISCONNECT_RESET_AFTER
+            {
+                if !budget.reserve() {
+                    continue;
+                }
+                let _ = Network::new(eff).reset(conn_id).await;
+                if let Some(slot) = self.disconnect_sent.get_mut(&conn_id) {
+                    slot.reset_sent = true;
+                }
+                continue;
+            }
+            let rounds_since = round.saturating_sub(attempt.sent_round);
+            if rounds_since < DISCONNECT_RETRY_ROUNDS && now < attempt.last_sent + DISCONNECT_RETRY_AFTER {
+                continue;
+            }
+            let manager = self.manager.clone();
+            if budget.send(eff, &manager, ManagerMessage::Disconnect(attempt.peer, conn_id)).await
+                && let Some(slot) = self.disconnect_sent.get_mut(&conn_id)
+            {
+                slot.attempts = slot.attempts.saturating_add(1);
+                slot.last_sent = now;
+                slot.sent_round = round;
+            }
+        }
+    }
+
+    /// An outstanding `Disconnect` makes the next tick a full round, so rounds accumulate
+    /// while the connection stays up. The 5s and 15s deadlines are the same wake when a
+    /// tick is late.
+    fn disconnect_outstanding(&self) -> bool {
+        self.disconnect_sent.values().any(|attempt| !attempt.reset_sent)
     }
 
     fn drop_bearer(&mut self, peer: Peer, conn_id: ConnectionId) {
@@ -1389,6 +1493,7 @@ impl PeerSelection {
             || self.next_evict_at.is_some_and(|at| at <= now)
             || self.lost_dial_due(now)
             || self.local_use_due(now)
+            || self.disconnect_outstanding()
     }
 
     fn lost_dial_due(&self, now: Instant) -> bool {
@@ -1452,6 +1557,13 @@ impl PeerSelection {
         for carried in self.carried_dial.values() {
             consider(carried.since + lost_after);
         }
+        for attempt in self.disconnect_sent.values() {
+            if attempt.reset_sent {
+                continue;
+            }
+            consider(attempt.last_sent + DISCONNECT_RETRY_AFTER);
+            consider(attempt.first_sent + DISCONNECT_RESET_AFTER);
+        }
         for bearer in self.inbound_peers.values() {
             if bearer.wanted != bearer.applied
                 && let Some(sent) = bearer.local_use_sent_at
@@ -1500,6 +1612,7 @@ impl PeerSelection {
     }
 
     async fn run_round(&mut self, now: Instant, view: Option<PeerView>, eff: &Effects<PeerSelectionMsg>) {
+        self.disconnect_round = self.disconnect_round.saturating_add(1);
         self.lift_due_demotions(now);
         let mut budget = self.budget();
         if let Some(view) = view.as_ref() {
@@ -1512,12 +1625,14 @@ impl PeerSelection {
         } else {
             self.expire_lost_dials(None, now, eff).await;
             // The view generation did not move, so reconcile does not run. A ban still has to
-            // name the bearer it already tracked.
-            self.disconnect_cooling(eff, &mut budget).await;
+            // name the bearer it already tracked. The bearer set is unchanged, so an outstanding
+            // disconnect is still for a connection in that view.
+            self.disconnect_cooling(now, eff, &mut budget).await;
             // Generation unchanged means the bearer set and remote temperature are unchanged.
             // A cold deadline that came due still closes from the last observation.
             self.consider_stored_cold(now, eff, &mut budget).await;
         }
+        self.follow_up_disconnects(now, eff, &mut budget).await;
         self.cooldowns.lift_due(now);
         self.ensure_static_peers(now, eff, &mut budget).await;
         self.promote_eligible_maintenance(now, eff, &mut budget).await;
