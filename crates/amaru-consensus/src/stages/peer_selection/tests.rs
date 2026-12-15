@@ -2153,6 +2153,48 @@ fn a_lost_disconnect_is_sent_again_after_three_rounds() {
 }
 
 #[test]
+fn a_cold_disconnect_is_sent_again_while_the_connection_stays_up() {
+    let peer = TestPrep::peer("8.8.8.6:6");
+    let conn_id = ConnectionId::initial();
+    let mut prep = test_prep(&[]);
+    prep.state.target_upstream_peers = 0;
+    prep.state.target_downstream_peers = 1;
+    far_deadlines(&mut prep.state);
+    let mut bearer = adopt(
+        &ViewConn::new(peer, conn_id, ConnectionDirection::Inbound, MiniProtocolUse::None).full_duplex(false).build(),
+        MiniProtocolUse::None,
+    );
+    bearer.remote_was_hot = true;
+    prep.state.inbound_peers.insert(peer, bearer);
+    prep.scripted_view = Some(peer_view(
+        1,
+        vec![
+            ViewConn::new(peer, conn_id, ConnectionDirection::Inbound, MiniProtocolUse::None)
+                .full_duplex(false)
+                .build(),
+        ],
+        BTreeMap::new(),
+    ));
+
+    let (mut running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Tick);
+    assert_eq!(disconnects(&running), vec![(peer, conn_id)]);
+    assert!(ps_state(&running).disconnect_sent.contains_key(&conn_id));
+    assert!(!ps_state(&running).inbound_peers.contains_key(&peer));
+
+    let started = running.now();
+    drive_until(&mut running, started + 2 * super::TICK_INTERVAL + Duration::from_millis(50));
+    assert_eq!(disconnects(&running), vec![(peer, conn_id)]);
+
+    drive_until(&mut running, started + 3 * super::TICK_INTERVAL + Duration::from_millis(50));
+    assert_eq!(disconnects(&running), vec![(peer, conn_id), (peer, conn_id)]);
+    let state = ps_state(&running);
+    let attempt = state.disconnect_sent.get(&conn_id).expect("attempt still tracked");
+    assert_eq!(attempt.attempts, 2);
+    assert!(!attempt.reset_sent);
+    assert!(!ps_state(&running).inbound_peers.contains_key(&peer), "a lost close is not adopted again");
+}
+
+#[test]
 fn a_lost_disconnect_is_sent_again_after_five_seconds() {
     let peer = TestPrep::peer("8.8.8.2:2");
     let conn_id = ConnectionId::initial();
