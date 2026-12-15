@@ -583,22 +583,20 @@ impl PeerSelection {
         // was made for. A forgotten head is skipped so a later address is still tried.
         let listed = eff.external(QueryAlternativesEffect::new(candidate.clone())).await.alternatives;
         let addrs: Vec<Peer> = listed.into_iter().map(|(_, addr)| addr).collect();
-        // The caller picked `peer`. Replace it only when that address is forgotten, and
-        // do not take an address another dial already owns.
-        let peer = if !self.forgotten.contains(&peer) {
-            peer
+        // The caller picked `peer`. Skip it when it is forgotten or another dial still
+        // holds it, and take the next address that is free. A claimed peer must not
+        // stop the caller from dialling its other peers.
+        let requested = peer;
+        let peer = if !self.forgotten.contains(&requested) && !self.address_claimed(requested) {
+            requested
         } else if let Some(addr) =
             addrs.iter().copied().find(|addr| !self.forgotten.contains(addr) && !self.address_claimed(*addr))
         {
             addr
         } else {
-            self.hold_dial_many(peer, std::iter::once(candidate), now, DIAL_HOLDOFF);
-            return false;
+            self.hold_dial_many(requested, std::iter::once(candidate), now, DIAL_HOLDOFF);
+            return self.address_claimed(requested);
         };
-        // The caller still has other peers to dial. Skipping this one must not stop that loop.
-        if self.address_claimed(peer) {
-            return true;
-        }
         let alternatives: Vec<Peer> = addrs
             .into_iter()
             .filter(|addr| *addr != peer && !self.forgotten.contains(addr) && !self.address_claimed(*addr))
@@ -2042,12 +2040,13 @@ pub async fn stage(mut state: PeerSelection, msg: PeerSelectionMsg, eff: Effects
         }
         PeerSelectionMsg::AddPeer(peer) => {
             let was_banned = state.cooldowns.cooldown_until.remove(&peer).is_some();
-            if !state.outbound_peers.contains_key(&peer) {
+            if !state.address_claimed(peer) {
                 let candidate = PeerCandidate::from(peer);
                 info!(protocols::peer_selection::peer::ADDED, peer, candidate = candidate.clone(), was_banned);
                 let now = eff.clock().await;
                 let id = state.mint_dial_id();
                 eff.send(&state.dialer, DialerMsg::Dial { id, peer, alternatives: Vec::new() }).await;
+                state.claim_dial(id, peer, &[]);
                 state.outbound_peers.insert(peer, OutboundIntent::Dialing { id, since: now, candidate, conn: None });
             } else {
                 info!(protocols::peer_selection::peer::ADD_SKIPPED, peer, reason = "already_added");
