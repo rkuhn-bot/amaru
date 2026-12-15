@@ -553,6 +553,66 @@ fn a_shared_socket_stays_when_one_static_name_moves() {
 }
 
 #[test]
+fn a_moved_static_name_lowers_the_old_socket_before_disconnect() {
+    let name = relay();
+    let old = TestPrep::peer("9.9.9.9:9");
+    let moved = TestPrep::peer("8.8.8.8:8");
+    let conn_id = ConnectionId::initial();
+    let mut prep = test_prep(&[]);
+    prep.extra_static.insert(name.clone());
+    prep.state.target_upstream_peers = 0;
+    far_deadlines(&mut prep.state);
+    prep.state.bound.insert(name.clone(), old);
+    let mut bearer = adopt(
+        &view_conn(old, conn_id, ConnectionDirection::Outbound, MiniProtocolUse::Diffusion),
+        MiniProtocolUse::Diffusion,
+    );
+    bearer.remote_was_hot = true;
+    bearer.local_use_sent_at = Some(sim_t0());
+    prep.state.outbound_peers.insert(old, OutboundIntent::Connected(bearer));
+    prep.resolutions.insert(name.clone(), vec![(NON_SRV_PRIORITY, moved)]);
+    let mut record = cold_inbound(old, conn_id, false);
+    record.direction = ConnectionDirection::Outbound;
+    record.local_use = MiniProtocolUse::Diffusion;
+    prep.established_connections.push(record);
+
+    let (mut running, _guards, _logs) = crate::stages::peer_selection::test_setup::setup_preload(
+        &prep,
+        [PeerSelectionMsg::Resolved(ResolvePeerCandidateResult {
+            candidate: name.clone(),
+            origin: crate::performance::PeerSource::Static,
+            peer: Some(moved),
+        })],
+    );
+
+    let sends = manager_sends(&running);
+    assert!(sends.iter().any(|msg| matches!(msg, ManagerMessage::ForgetStatic(peer) if *peer == old)));
+    assert!(sends.iter().any(|msg| matches!(
+        msg,
+        ManagerMessage::SetLocalUse { peer, local_use, .. }
+            if *peer == old && *local_use == MiniProtocolUse::None
+    )));
+    assert!(disconnects(&running).is_empty());
+    match ps_state(&running).outbound_peers.get(&old) {
+        Some(OutboundIntent::Connected(bearer)) => {
+            assert_eq!(bearer.wanted, MiniProtocolUse::None);
+            assert_eq!(bearer.applied, MiniProtocolUse::Diffusion);
+        }
+        other => panic!("old socket kept while diffusion is still applied, got {other:?}"),
+    }
+
+    let past = sim_t0() + REMOTE_COLD_DWELL + Duration::from_secs(5);
+    drive_until(&mut running, past);
+    assert!(disconnects(&running).is_empty(), "the stop has not reported None");
+
+    let performance = running.resources().get::<ResourcePerformance>().expect("performance").clone();
+    performance.record_local_use_applied(PeerCandidate::from(old), conn_id, MiniProtocolUse::None, observed_now());
+    prep.rt.block_on(performance.remote_use(conn_id));
+    drive_until(&mut running, past + Duration::from_secs(1));
+    assert_eq!(disconnects(&running), vec![(old, conn_id)]);
+}
+
+#[test]
 fn a_banned_static_peer_is_not_dialed() {
     let peer = TestPrep::peer("10.0.0.1:1");
     let mut prep = test_prep(&["10.0.0.1:1"]);
