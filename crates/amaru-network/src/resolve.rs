@@ -21,10 +21,11 @@
 //! answer fall back to a blocking `getaddrinfo` behind the resolver's
 //! semaphores. A timeout or a server failure does not. A name the global
 //! resolver answers, including a public address for a VPN-internal name, is
-//! not checked with `getaddrinfo`. SRV lookup uses the hickory client.
-//! Each target hostname uses that same `getaddrinfo` admission. Duplicate
-//! addresses are dropped. The peer-selection effect keeps the first
-//! alternative; probe uses the whole list.
+//! not checked with `getaddrinfo`. SRV lookup uses the hickory client and
+//! returns every usable target. Each target hostname uses that same
+//! `getaddrinfo` admission. Duplicate addresses are dropped. The ordered list
+//! is what a dial walks later. The first address is the one dialled until
+//! then. Probe uses the same list.
 //!
 //! A missing or unreadable config fails construction. Lookup failures stay
 //! per-candidate: the list is empty and the reason is returned. The caller
@@ -32,7 +33,7 @@
 //! is not a failure of the candidate.
 
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fmt,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
     sync::{Arc, Mutex},
@@ -134,16 +135,8 @@ impl Resolver for SystemResolver {
 
 #[derive(Clone)]
 enum HostLookup {
-    Found(Peer),
-    Failed {
-        candidate: String,
-        reason: String,
-    },
-    /// No address, and this path does not produce a resolve failure.
-    ///
-    /// A literal address that [`first_viable_peer`] rejects already emitted
-    /// `ADDRESS_REJECTED`.
-    Empty,
+    Found(Vec<Peer>),
+    Failed { candidate: String, reason: String },
 }
 
 async fn lookup<C: host_gate::MonoClock>(
@@ -161,12 +154,14 @@ async fn lookup<C: host_gate::MonoClock>(
 
 fn host_result(lookup: HostLookup) -> LookupResult {
     match lookup {
-        HostLookup::Found(peer) => LookupResult::addresses(vec![(NON_SRV_PRIORITY, peer)]).with_ttl(HOST_LOOKUP_TTL),
+        HostLookup::Found(peers) => {
+            LookupResult::addresses(peers.into_iter().map(|peer| (NON_SRV_PRIORITY, peer)).collect())
+                .with_ttl(HOST_LOOKUP_TTL)
+        }
         HostLookup::Failed { candidate, reason } if reason == host_gate::TIMEOUT_REASON => {
             LookupResult::failed(candidate, reason)
         }
         HostLookup::Failed { candidate, reason } => LookupResult::failed(candidate, reason).with_ttl(HOST_LOOKUP_TTL),
-        HostLookup::Empty => LookupResult::addresses(Vec::new()).with_ttl(HOST_LOOKUP_TTL),
     }
 }
 
@@ -355,21 +350,27 @@ fn decide(host: &str, port: u16, query: NameQuery, fallback: Option<HostLookup>)
 }
 
 fn answer_result(candidate: &str, addrs: Vec<SocketAddr>, ttl: Duration, record_ttls: Vec<Duration>) -> LookupResult {
-    match first_viable_peer(addrs) {
-        Some(peer) => {
-            LookupResult::addresses(vec![(NON_SRV_PRIORITY, peer)]).with_ttl(ttl).with_record_ttls(record_ttls)
-        }
-        None => LookupResult::failed(candidate, "no viable address").with_ttl(ttl).with_record_ttls(record_ttls),
+    let peers = interleave_families(viable_peers(addrs));
+    if peers.is_empty() {
+        LookupResult::failed(candidate, "no viable address").with_ttl(ttl).with_record_ttls(record_ttls)
+    } else {
+        LookupResult::addresses(peers.into_iter().map(|peer| (NON_SRV_PRIORITY, peer)).collect())
+            .with_ttl(ttl)
+            .with_record_ttls(record_ttls)
     }
 }
 
 fn blocking_lookup(host: &str, port: u16) -> HostLookup {
     let candidate = format!("{host}:{port}");
     match (host, port).to_socket_addrs() {
-        Ok(addrs) => match first_viable_peer(addrs) {
-            Some(peer) => HostLookup::Found(peer),
-            None => HostLookup::Failed { candidate, reason: "no viable address".to_string() },
-        },
+        Ok(addrs) => {
+            let peers = interleave_families(viable_peers(addrs));
+            if peers.is_empty() {
+                HostLookup::Failed { candidate, reason: "no viable address".to_string() }
+            } else {
+                HostLookup::Found(peers)
+            }
+        }
         Err(error) => HostLookup::Failed { candidate, reason: error.to_string() },
     }
 }
@@ -452,15 +453,19 @@ async fn resolve_srv<C: host_gate::MonoClock>(
         return LookupResult::failed(query, "no viable SRV address").with_class(class);
     }
     let record_ttls = records.iter().map(|record| record.ttl).collect();
-    let mut peers = Vec::new();
+    let mut groups: BTreeMap<u16, Vec<Peer>> = BTreeMap::new();
     let mut seen = BTreeSet::new();
     for record in &records {
-        if let HostLookup::Found(peer) = resolve_host(hosts, &record.target, record.port, admit).await
-            && seen.insert(peer)
-        {
-            peers.push((record.priority, peer));
+        for peer in resolve_host_peers(hosts, &record.target, record.port, admit).await {
+            if seen.insert(peer) {
+                groups.entry(record.priority).or_default().push(peer);
+            }
         }
     }
+    let peers: Vec<(u16, Peer)> = groups
+        .into_iter()
+        .flat_map(|(priority, peers)| interleave_families(peers).into_iter().map(move |peer| (priority, peer)))
+        .collect();
     if peers.is_empty() {
         LookupResult::failed(query, "no viable SRV address")
     } else {
@@ -469,20 +474,23 @@ async fn resolve_srv<C: host_gate::MonoClock>(
 }
 
 /// A literal address skips `getaddrinfo`. A hostname uses the same admission as a host candidate.
-async fn resolve_host<C: host_gate::MonoClock>(
+async fn resolve_host_peers<C: host_gate::MonoClock>(
     hosts: &host_gate::HostGate<C>,
     host: &str,
     port: u16,
     admit: ResolverAdmit,
-) -> HostLookup {
+) -> Vec<Peer> {
     if let Ok(ip) = host.parse::<IpAddr>() {
-        return match first_viable_peer(std::iter::once(SocketAddr::new(ip, port))) {
-            Some(peer) => HostLookup::Found(peer),
-            None => HostLookup::Empty,
-        };
+        return viable_peers(std::iter::once(SocketAddr::new(ip, port)));
     }
     let budget = hosts.budget();
-    hosts.resolve_within(host, port, admit, budget).await
+    match hosts.resolve_within(host, port, admit, budget).await {
+        HostLookup::Found(peers) => peers,
+        HostLookup::Failed { candidate, reason } => {
+            warn!(protocols::peer_selection::peer::RESOLVE_FAILED, candidate = candidate.as_str(), reason = reason);
+            Vec::new()
+        }
+    }
 }
 
 /// CIP-0155 query name from [`Resolver`](amaru_ouroboros::Resolver).
@@ -496,10 +504,16 @@ fn cardano_srv_name(name: &DnsName) -> String {
     }
 }
 
+#[cfg(test)]
 fn first_viable_peer(addrs: impl IntoIterator<Item = SocketAddr>) -> Option<Peer> {
+    viable_peers(addrs).into_iter().next()
+}
+
+fn viable_peers(addrs: impl IntoIterator<Item = SocketAddr>) -> Vec<Peer> {
+    let mut peers = Vec::new();
     for addr in addrs {
         match Peer::try_from(addr) {
-            Ok(peer) => return Some(peer),
+            Ok(peer) => peers.push(peer),
             Err(reason) => {
                 warn!(
                     protocols::peer_selection::peer::ADDRESS_REJECTED,
@@ -509,7 +523,39 @@ fn first_viable_peer(addrs: impl IntoIterator<Item = SocketAddr>) -> Option<Peer
             }
         }
     }
-    None
+    peers
+}
+
+/// IPv6, then IPv4, then IPv6, keeping the order inside each family.
+fn interleave_families(peers: Vec<Peer>) -> Vec<Peer> {
+    let mut v6 = Vec::new();
+    let mut v4 = Vec::new();
+    for peer in peers {
+        if peer.ip().is_ipv6() { v6.push(peer) } else { v4.push(peer) }
+    }
+    let mut out = Vec::with_capacity(v6.len() + v4.len());
+    let mut v6 = v6.into_iter();
+    let mut v4 = v4.into_iter();
+    loop {
+        match (v6.next(), v4.next()) {
+            (Some(left), Some(right)) => {
+                out.push(left);
+                out.push(right);
+            }
+            (Some(left), None) => {
+                out.push(left);
+                out.extend(v6);
+                break;
+            }
+            (None, Some(right)) => {
+                out.push(right);
+                out.extend(v4);
+                break;
+            }
+            (None, None) => break,
+        }
+    }
+    out
 }
 
 #[cfg(test)]
@@ -570,6 +616,26 @@ mod tests {
     }
 
     #[test]
+    fn families_alternate_starting_with_ipv6() {
+        let v4a = Peer::try_from(v4(1, 3001)).unwrap();
+        let v4b = Peer::try_from(v4(2, 3001)).unwrap();
+        let v6a = Peer::try_from(SocketAddr::from((Ipv6Addr::from_str("2001:db8::1").unwrap(), 3001))).unwrap();
+        let v6b = Peer::try_from(SocketAddr::from((Ipv6Addr::from_str("2001:db8::2").unwrap(), 3001))).unwrap();
+        assert_eq!(interleave_families(vec![v4a, v4b, v6a, v6b]), vec![v6a, v4a, v6b, v4b]);
+    }
+
+    #[test]
+    fn a_host_answer_keeps_every_address() {
+        let v4a = v4(1, 3001);
+        let v6 = SocketAddr::from((Ipv6Addr::from_str("2001:db8::1").unwrap(), 3001));
+        let result = answer_result("relay.example:3001", vec![v4a, v6], HOST_LOOKUP_TTL, Vec::new());
+        assert_eq!(
+            result.alternatives,
+            vec![(NON_SRV_PRIORITY, Peer::try_from(v6).unwrap()), (NON_SRV_PRIORITY, Peer::try_from(v4a).unwrap()),]
+        );
+    }
+
+    #[test]
     fn first_viable_peer_none_when_all_rejected() {
         let mapped = SocketAddr::from((Ipv6Addr::from_str("::ffff:10.0.0.1").unwrap(), 3001));
         assert_eq!(first_viable_peer([mapped]), None);
@@ -620,7 +686,7 @@ mod tests {
             "relay.example",
             3001,
             NameQuery::Answer { addrs: vec![addr], ttl, record_ttls: vec![ttl] },
-            Some(HostLookup::Found(Peer::try_from(v4(9, 3001)).unwrap())),
+            Some(HostLookup::Found(vec![Peer::try_from(v4(9, 3001)).unwrap()])),
         );
         assert_eq!(result.alternatives, vec![(NON_SRV_PRIORITY, Peer::try_from(addr).unwrap())]);
         assert_eq!(result.ttl, Some(ttl));
@@ -635,7 +701,7 @@ mod tests {
             "missing.example",
             3001,
             NameQuery::Missing { class: LookupClass::NxDomain },
-            Some(HostLookup::Found(peer)),
+            Some(HostLookup::Found(vec![peer])),
         );
         assert_eq!(result.alternatives, vec![(NON_SRV_PRIORITY, peer)]);
         assert_eq!(result.ttl, Some(HOST_LOOKUP_TTL));
@@ -696,7 +762,7 @@ mod tests {
             "slow.example",
             3001,
             NameQuery::Failed { reason: host_gate::TIMEOUT_REASON.to_string() },
-            Some(HostLookup::Found(Peer::try_from(v4(8, 3001)).unwrap())),
+            Some(HostLookup::Found(vec![Peer::try_from(v4(8, 3001)).unwrap()])),
         );
         assert!(result.alternatives.is_empty());
         assert_eq!(result.failure.as_ref().unwrap().reason, host_gate::TIMEOUT_REASON);
@@ -709,7 +775,7 @@ mod tests {
             "broken.example",
             3001,
             NameQuery::Failed { reason: "no connections available".to_string() },
-            Some(HostLookup::Found(Peer::try_from(v4(8, 3001)).unwrap())),
+            Some(HostLookup::Found(vec![Peer::try_from(v4(8, 3001)).unwrap()])),
         );
         assert_eq!(result.failure.as_ref().unwrap().reason, "no connections available");
         assert!(result.ttl.is_none());
