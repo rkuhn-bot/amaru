@@ -112,6 +112,14 @@ fn observed_instant(at: ObservedAt) -> Instant {
     Instant::at_offset(at.elapsed, at.global_epoch_offset)
 }
 
+fn duplex_inbound(view: Option<&PeerView>, peer: Peer) -> bool {
+    view.is_some_and(|view| {
+        view.connections.iter().any(|conn| {
+            viewed_peer(&conn.peer) == peer && conn.direction == ConnectionDirection::Inbound && conn.full_duplex
+        })
+    })
+}
+
 /// Socket stored in a view row. Rows are [`PeerCandidate::Socket`] values.
 fn viewed_peer(candidate: &PeerCandidate) -> Peer {
     crate::performance::literal_socket(candidate).unwrap_or_else(|| unreachable!("view row is a socket"))
@@ -194,6 +202,23 @@ impl DesiredBearer {
             applied: conn.local_use,
             remote_use: conn.remote_use,
             local_use_sent_at: None,
+            remote_cold_until: None,
+            remote_was_hot: false,
+            candidate,
+        }
+    }
+
+    /// A socket the dialer already opened, cooled before the handshake is in the view.
+    ///
+    /// `applied` stays hot until a view reports otherwise, so the cold path waits for that report.
+    fn cooling(id: ConnectionId, candidate: PeerCandidate, now: Instant) -> Self {
+        Self {
+            id,
+            full_duplex: false,
+            wanted: MiniProtocolUse::None,
+            applied: MiniProtocolUse::Diffusion,
+            remote_use: MiniProtocolUse::None,
+            local_use_sent_at: Some(now),
             remote_cold_until: None,
             remote_was_hot: false,
             candidate,
@@ -530,6 +555,11 @@ impl PeerSelection {
             DialReport::Dropped { id } => {
                 if let Some(peer) = self.peer_for_dial(id) {
                     self.outbound_peers.remove(&peer);
+                    // An inbound still covers the name. Otherwise the binding would keep the
+                    // hostname out of later dials after this attempt is gone.
+                    if !self.inbound_peers.contains_key(&peer) {
+                        self.unbind_peer(&peer);
+                    }
                 }
                 return;
             }
@@ -992,34 +1022,50 @@ impl PeerSelection {
             // The handshake is in the view. Leave the dial in place so this round's adopt
             // records it and emits `connected`. Installing the bearer here skipped that span,
             // and the peers view never learned the negotiated duplex flag.
+            // A duplex inbound already carries our initiators, so that record is a cooled bearer.
             if established.is_some() {
+                if let Some(conn_id) = conn
+                    && duplex_inbound(view, peer)
+                {
+                    self.cool_opened_dial(peer, conn_id, candidate, now, eff).await;
+                }
                 continue;
             }
             // The dialer named this socket. Only that socket's close ends the dial.
-            if let Some(conn_id) = conn
-                && let Some((at, uninteresting)) = self.close_of_dial(view, peer, conn_id)
-            {
-                self.applied_close.insert(peer, at);
-                if uninteresting {
-                    self.hold_uninteresting_close(peer, now, eff).await;
-                } else if self.is_static_peer(&peer, eff).await {
-                    self.hold_static_close(peer, now, eff).await;
-                } else {
-                    self.clear_dial_holdoff(peer, &candidate, eff).await;
+            // The connect deadline is from dial start and is shorter than a handshake, so it
+            // does not apply once the socket exists.
+            if let Some(conn_id) = conn {
+                if let Some((at, uninteresting)) = self.close_of_dial(view, peer, conn_id) {
+                    self.applied_close.insert(peer, at);
+                    if uninteresting {
+                        self.hold_uninteresting_close(peer, now, eff).await;
+                    } else if self.is_static_peer(&peer, eff).await {
+                        self.hold_static_close(peer, now, eff).await;
+                    } else {
+                        self.clear_dial_holdoff(peer, &candidate, eff).await;
+                    }
+                    self.outbound_peers.remove(&peer);
+                    self.unbind_peer(&peer);
+                    self.demoted_until.remove(&peer);
+                    debug!(
+                        protocols::peer_selection::peer::DISCONNECTED,
+                        peer,
+                        candidate,
+                        conn_id = conn_id.as_u64(),
+                        direction = ConnectionDirection::Outbound,
+                    );
+                } else if duplex_inbound(view, peer) {
+                    // The socket is not in the view yet. A cooled bearer would be dropped as
+                    // already gone. Ask the manager to stop and keep the dial until it appears.
+                    eff.send(
+                        &self.manager,
+                        ManagerMessage::SetLocalUse { peer, conn_id, local_use: MiniProtocolUse::None },
+                    )
+                    .await;
                 }
-                self.outbound_peers.remove(&peer);
-                self.unbind_peer(&peer);
-                self.demoted_until.remove(&peer);
-                debug!(
-                    protocols::peer_selection::peer::DISCONNECTED,
-                    peer,
-                    candidate,
-                    conn_id = conn_id.as_u64(),
-                    direction = ConnectionDirection::Outbound,
-                );
                 continue;
             }
-            // No report arrived. The dialer may still be in the connect.
+            // No socket yet. The dialer may still be in the connect.
             if now >= since + lost_after {
                 let names = self.related_candidates(peer, eff).await;
                 self.outbound_peers.remove(&peer);
@@ -1032,17 +1078,24 @@ impl PeerSelection {
             // Cancel it and keep the entry until the dialer reports the attempt finished.
             // A one-way inbound does not: cancelling would make the next round dial again
             // while this connect is still in the dialer.
-            let duplex = view.is_some_and(|view| {
-                view.connections.iter().any(|conn| {
-                    viewed_peer(&conn.peer) == peer
-                        && conn.direction == ConnectionDirection::Inbound
-                        && conn.full_duplex
-                })
-            });
-            if duplex {
+            if duplex_inbound(view, peer) {
                 eff.send(&self.dialer, DialerMsg::Cancel(peer)).await;
             }
         }
+    }
+
+    /// Lower a socket the dialer opened and keep it, so the cold path disconnects it.
+    async fn cool_opened_dial(
+        &mut self,
+        peer: Peer,
+        conn_id: ConnectionId,
+        candidate: PeerCandidate,
+        now: Instant,
+        eff: &Effects<PeerSelectionMsg>,
+    ) {
+        let bearer = DesiredBearer::cooling(conn_id, candidate, now);
+        eff.send(&self.manager, ManagerMessage::SetLocalUse { peer, conn_id, local_use: MiniProtocolUse::None }).await;
+        self.outbound_peers.insert(peer, OutboundIntent::Connected(bearer));
     }
 
     /// Returns whether a cooling bearer still needs `Disconnect` after this round.
@@ -1498,8 +1551,8 @@ impl PeerSelection {
     fn lost_dial_due(&self, now: Instant) -> bool {
         let lost_after = self.dial_lost_after();
         self.outbound_peers.values().any(|intent| match intent {
-            OutboundIntent::Dialing { since, .. } => now >= *since + lost_after,
-            OutboundIntent::Connected(_) => false,
+            OutboundIntent::Dialing { since, conn: None, .. } => now >= *since + lost_after,
+            OutboundIntent::Dialing { conn: Some(_), .. } | OutboundIntent::Connected(_) => false,
         })
     }
 
@@ -1548,7 +1601,7 @@ impl PeerSelection {
         }
         let lost_after = self.dial_lost_after();
         for intent in self.outbound_peers.values() {
-            if let OutboundIntent::Dialing { since, .. } = intent {
+            if let OutboundIntent::Dialing { since, conn: None, .. } = intent {
                 consider(*since + lost_after);
             }
         }
