@@ -234,7 +234,18 @@ impl PeerSelection {
         let mut dials = Vec::new();
         for candidate in candidates {
             let alternatives = self.alternatives(&candidate, eff).await;
-            let peer = alternatives.first().map(|(_, peer)| *peer).or_else(|| self.bound.get(&candidate).copied());
+            // A later address covers this name when the name is bound to it, or that dial
+            // was opened for the name. Another peer's dial of the same socket does not.
+            let named = self.bound.get(&candidate).copied();
+            let covered = alternatives.iter().map(|(_, peer)| *peer).find(|peer| {
+                let outbound = match self.outbound_peers.get(peer) {
+                    Some(OutboundIntent::Dialing { candidate: dialled, .. }) => dialled == &candidate,
+                    Some(OutboundIntent::Connected(bearer)) => bearer.candidate == candidate,
+                    None => false,
+                };
+                outbound || named == Some(*peer)
+            });
+            let peer = covered.or_else(|| alternatives.first().map(|(_, peer)| *peer)).or(named);
             let outbound = peer.and_then(|peer| self.outbound_peers.get(&peer));
             let (outbound_dialing, outbound_connected) = match outbound {
                 Some(OutboundIntent::Dialing { .. }) => (true, None),
