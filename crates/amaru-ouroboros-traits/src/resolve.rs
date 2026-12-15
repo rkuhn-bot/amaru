@@ -60,9 +60,16 @@ pub struct LookupResult {
     pub failure: Option<LookupFailure>,
     /// How long the caller may treat this answer as current.
     ///
-    /// `None` when the lookup was not cached. A host lookup that reached
-    /// `getaddrinfo` uses [`HOST_LOOKUP_TTL`].
+    /// `None` when the lookup was not cached and did not carry a record
+    /// lifetime. A `getaddrinfo` answer uses [`HOST_LOOKUP_TTL`]. A hickory
+    /// answer uses the lookup's `valid_until`.
     pub ttl: Option<Duration>,
+    /// TTL of each address record, when the lookup had records.
+    ///
+    /// Empty for sockets and for `getaddrinfo`. A later re-resolution decides
+    /// how these combine. Hickory's `valid_until` is the sooner of the two
+    /// families and is what [`Self::ttl`] reports.
+    pub record_ttls: Vec<Duration>,
 }
 
 /// Fixed validity of a host lookup. `getaddrinfo` does not return a record TTL.
@@ -70,7 +77,7 @@ pub const HOST_LOOKUP_TTL: Duration = Duration::from_secs(60);
 
 impl LookupResult {
     pub fn addresses(alternatives: Vec<(u16, Peer)>) -> Self {
-        Self { alternatives, failure: None, ttl: None }
+        Self { alternatives, failure: None, ttl: None, record_ttls: Vec::new() }
     }
 
     pub fn failed(candidate: impl Into<String>, reason: impl Into<String>) -> Self {
@@ -78,11 +85,17 @@ impl LookupResult {
             alternatives: Vec::new(),
             failure: Some(LookupFailure { candidate: candidate.into(), reason: reason.into() }),
             ttl: None,
+            record_ttls: Vec::new(),
         }
     }
 
     pub fn with_ttl(mut self, ttl: Duration) -> Self {
         self.ttl = Some(ttl);
+        self
+    }
+
+    pub fn with_record_ttls(mut self, record_ttls: Vec<Duration>) -> Self {
+        self.record_ttls = record_ttls;
         self
     }
 }
@@ -107,6 +120,15 @@ pub trait Resolver: Send + Sync + 'static {
     fn resolve_for(&self, candidate: PeerCandidate, admit: ResolverAdmit) -> BoxFuture<'static, LookupResult> {
         let _ = admit;
         self.resolve(candidate)
+    }
+
+    /// Reload the system resolver configuration.
+    ///
+    /// `true` means the new configuration is in use. `false` means the previous
+    /// one was kept. The default does nothing and returns `true`, so a
+    /// simulation resolver does not read the operating system.
+    fn rebuild(&self) -> BoxFuture<'static, bool> {
+        Box::pin(async { true })
     }
 }
 
