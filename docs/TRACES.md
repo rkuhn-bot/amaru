@@ -3093,7 +3093,6 @@ For information on how to use and filter these traces, see [monitoring/README.md
 | name | kind | levels | public | description | required fields | optional fields |
 | --- | --- | --- | --- | --- | --- | --- |
 | `accepted` | `span` |  | public | An inbound connection was accepted from a peer | peer, conn_id |  |
-| `add` | `span` |  | public | A new peer was added to the manager | peer |  |
 | `close_failed` | `event` | debug, error | public | Closing the socket of a dead connection failed | peer, error |  |
 | `connect` | `event` | info | public | Initiating an outbound connection to a peer | peer |  |
 | `connect_discarded` | `event` | debug, info | public | A connection request for a peer was discarded. Reason ∈ {already_connected_or_scheduled, already_connected, not_added}. | peer, reason |  |
@@ -3117,14 +3116,6 @@ For information on how to use and filter these traces, see [monitoring/README.md
 | --- | --- | --- |
 | `peer` | `string` | ✓ |
 | `conn_id` | `integer` | ✓ |
-
-</details>
-
-<details><summary>span: `add`</summary>
-
-| field | type | required |
-| --- | --- | --- |
-| `peer` | `string` | ✓ |
 
 </details>
 

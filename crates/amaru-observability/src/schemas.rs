@@ -2421,10 +2421,6 @@ define_schemas! {
                     }
                 }
                 peer {
-                    /// A new peer was added to the manager
-                    public span ADD {
-                        required peer: %amaru_kernel::Peer
-                    }
                     /// Initiating an outbound connection to a peer
                     public event CONNECT {
                         levels: info

@@ -267,8 +267,8 @@ pub fn build_injector_peer(
     );
     let manager_ref = manager.without_state();
     let dialer_stage = stage_graph.stage("dialer", dialer::stage);
-    let dialer_stage = stage_graph
-        .wire_up(dialer_stage, dialer::Dialer::new(ManagerConfig::default().connection_timeout, manager_ref.clone()));
+    let dialer_stage =
+        stage_graph.wire_up(dialer_stage, dialer::Dialer::new(dialer::DEFAULT_CONNECTION_TIMEOUT, manager_ref.clone()));
     stage_graph
         .preload(&dialer_stage, [DialerMsg::Dial(Peer::try_from(injector)?)])
         .map_err(|_| anyhow::anyhow!("failed to preload injector peer dial"))?;
