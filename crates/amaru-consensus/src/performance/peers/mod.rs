@@ -151,7 +151,8 @@ impl PeerPerformance {
 
     /// First address of the latest successful resolution, in stored order.
     ///
-    /// That head is the address a dial uses. Priorities are not re-sorted here.
+    /// That head is the address a dial uses. A name is scored from the best
+    /// address in the same list. Priorities are not re-sorted here.
     pub(super) fn latest_resolved_peer(&self, candidate: &PeerCandidate) -> Option<Peer> {
         self.resolutions.as_ref()?.alternatives(candidate).first().map(|(_, peer)| *peer)
     }
