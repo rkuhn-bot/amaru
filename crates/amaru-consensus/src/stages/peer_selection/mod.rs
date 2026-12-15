@@ -112,6 +112,12 @@ fn observed_instant(at: ObservedAt) -> Instant {
     Instant::at_offset(at.elapsed, at.global_epoch_offset)
 }
 
+/// A connect failure recorded at or after `since` belongs to the dial that started then.
+fn connect_failed_since(view: Option<&PeerView>, peer: Peer, since: Instant) -> bool {
+    let Some(view) = view else { return false };
+    view.connect_failures.get(&PeerCandidate::from(peer)).copied().is_some_and(|at| observed_instant(at) >= since)
+}
+
 fn duplex_inbound(view: Option<&PeerView>, peer: Peer) -> bool {
     view.is_some_and(|view| {
         view.connections.iter().any(|conn| {
@@ -1035,6 +1041,23 @@ impl PeerSelection {
             // The connect deadline is from dial start and is shorter than a handshake, so it
             // does not apply once the socket exists.
             if let Some(conn_id) = conn {
+                // The handshake died before the peers view installed this id, so there is no
+                // close to match. The manager already dropped the socket.
+                if connect_failed_since(view, peer, since) {
+                    self.outbound_peers.remove(&peer);
+                    if !self.inbound_peers.contains_key(&peer) {
+                        self.unbind_peer(&peer);
+                    }
+                    self.demoted_until.remove(&peer);
+                    let names = self.related_candidates(peer, eff).await;
+                    self.hold_dial_many(
+                        peer,
+                        names.into_iter().chain(std::iter::once(candidate.clone())),
+                        now,
+                        DIAL_HOLDOFF,
+                    );
+                    continue;
+                }
                 if let Some((at, uninteresting)) = self.close_of_dial(view, peer, conn_id) {
                     self.applied_close.insert(peer, at);
                     if uninteresting {
@@ -1188,7 +1211,7 @@ impl PeerSelection {
             }
             match conn.direction {
                 ConnectionDirection::Inbound => self.adopt_inbound(conn),
-                ConnectionDirection::Outbound => self.adopt_outbound(conn),
+                ConnectionDirection::Outbound => self.adopt_outbound(conn, now),
             }
             self.consider_remote_cold(peer, conn.conn_id, now, eff, budget).await;
         }
@@ -1395,7 +1418,7 @@ impl PeerSelection {
         }
     }
 
-    fn adopt_outbound(&mut self, conn: &ViewConnection) {
+    fn adopt_outbound(&mut self, conn: &ViewConnection, now: Instant) {
         if let Some(OutboundIntent::Connected(bearer)) = self.outbound_peers.get_mut(&viewed_peer(&conn.peer))
             && bearer.id == conn.conn_id
         {
@@ -1403,6 +1426,23 @@ impl PeerSelection {
             return;
         }
         let peer = viewed_peer(&conn.peer);
+        // A retired socket kept dialling until this handshake appeared. Install it cooled,
+        // not at Diffusion. This round's time is the send time, so a later round can resend
+        // None once the interval has passed.
+        let cooled = match self.outbound_peers.get(&peer) {
+            Some(OutboundIntent::Dialing { conn: Some(id), candidate, .. })
+                if *id == conn.conn_id && self.demoted_until.contains_key(&peer) =>
+            {
+                Some(candidate.clone())
+            }
+            Some(OutboundIntent::Dialing { .. }) | Some(OutboundIntent::Connected(_)) | None => None,
+        };
+        if let Some(candidate) = cooled {
+            let mut bearer = DesiredBearer::cooling(conn.conn_id, candidate, now);
+            bearer.observe(conn);
+            self.outbound_peers.insert(peer, OutboundIntent::Connected(bearer));
+            return;
+        }
         let conn_id = conn.conn_id;
         let candidate = match self.outbound_peers.get(&peer) {
             Some(OutboundIntent::Dialing { candidate, .. }) => candidate.clone(),
