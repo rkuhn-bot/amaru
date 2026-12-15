@@ -207,7 +207,8 @@ impl PeerSelection {
             self.inbound_peers.insert(peer, bearer);
         }
         match outbound {
-            Some(OutboundIntent::Dialing { conn: None, .. }) => {
+            Some(OutboundIntent::Dialing { id, conn: None, .. }) => {
+                self.release_dial(id);
                 eff.send(&self.dialer, amaru_protocols::dialer::DialerMsg::Cancel(peer)).await;
             }
             Some(OutboundIntent::Dialing { id, since, candidate, conn: Some(conn_id) }) => {
