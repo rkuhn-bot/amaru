@@ -330,16 +330,24 @@ fn decide(host: &str, port: u16, query: NameQuery, fallback: Option<HostLookup>)
         NameQuery::Answer { addrs, ttl, record_ttls } => answer_result(&candidate, addrs, ttl, record_ttls),
         NameQuery::Missing { class } => match fallback {
             Some(lookup) => {
+                // A failed fallback did not confirm an empty NOERROR. Keeping NoData would
+                // clear addresses the previous lookup stored.
+                let fallback_failed = matches!(lookup, HostLookup::Failed { .. });
                 let result = host_result(lookup);
                 if result.alternatives.is_empty() {
                     let reason =
                         result.failure.map(|failure| failure.reason).unwrap_or_else(|| "no viable address".to_string());
+                    let class =
+                        if fallback_failed && class == LookupClass::NoData { LookupClass::Other } else { class };
                     LookupResult::failed(candidate, reason).with_class(class)
                 } else {
                     result
                 }
             }
-            None => LookupResult::failed(candidate, host_gate::TIMEOUT_REASON).with_class(class),
+            None => {
+                let class = if class == LookupClass::NoData { LookupClass::Other } else { class };
+                LookupResult::failed(candidate, host_gate::TIMEOUT_REASON).with_class(class)
+            }
         },
         NameQuery::Failed { reason } => LookupResult::failed(candidate, reason),
     }
@@ -400,6 +408,14 @@ fn ordered_usable_srv(records: impl IntoIterator<Item = SrvChoice>) -> Vec<SrvCh
     records
 }
 
+/// An empty `NOERROR` carries an SOA. A `NOERROR` whose records are not SRV does not.
+fn authoritative_empty_srv(error: &hickory_resolver::net::NetError) -> bool {
+    let hickory_resolver::net::NetError::Dns(hickory_resolver::net::DnsError::NoRecordsFound(records)) = error else {
+        return false;
+    };
+    records.response_code == hickory_resolver::proto::op::ResponseCode::NoError && records.soa.is_some()
+}
+
 /// Look up CIP-0155 SRV records for `name`.
 ///
 /// The query name is the one specified on [`Resolver`](amaru_ouroboros::Resolver).
@@ -418,7 +434,11 @@ async fn resolve_srv<C: host_gate::MonoClock>(
             return LookupResult::failed(query, error.to_string()).with_class(LookupClass::NxDomain);
         }
         Err(error) if error.is_no_records_found() => {
-            return LookupResult::failed(query, error.to_string()).with_class(LookupClass::NoData);
+            // Hickory reports NoRecordsFound both for an empty NOERROR and for NOERROR whose
+            // answer section has a different type. Only an SOA marks the empty one. The other
+            // must not clear stored addresses.
+            let class = if authoritative_empty_srv(&error) { LookupClass::NoData } else { LookupClass::Other };
+            return LookupResult::failed(query, error.to_string()).with_class(class);
         }
         Err(error) => return LookupResult::failed(query, error.to_string()),
     };
@@ -634,6 +654,39 @@ mod tests {
         );
         assert!(result.alternatives.is_empty());
         assert_eq!(result.failure.as_ref().map(|failure| failure.class), Some(LookupClass::NxDomain));
+    }
+
+    #[test]
+    fn an_empty_answer_whose_fallback_fails_does_not_clear_addresses() {
+        let timed_out = decide(
+            "missing.example",
+            3001,
+            NameQuery::Missing { class: LookupClass::NoData },
+            Some(HostLookup::Failed {
+                candidate: "missing.example:3001".into(),
+                reason: host_gate::TIMEOUT_REASON.into(),
+            }),
+        );
+        assert_eq!(timed_out.failure.as_ref().map(|failure| failure.class), Some(LookupClass::Other));
+
+        let no_time = decide("missing.example", 3001, NameQuery::Missing { class: LookupClass::NoData }, None);
+        assert_eq!(no_time.failure.as_ref().map(|failure| failure.class), Some(LookupClass::Other));
+    }
+
+    #[test]
+    fn an_srv_answer_of_another_type_is_not_an_empty_name() {
+        use hickory_resolver::{
+            net::{DnsError, NetError, NoRecords},
+            proto::{
+                op::{Query, ResponseCode},
+                rr::{Name, RecordType},
+            },
+        };
+
+        let query = Query::query(Name::root(), RecordType::SRV);
+        let records = NoRecords::new(query, ResponseCode::NoError);
+        let error = NetError::Dns(DnsError::NoRecordsFound(records));
+        assert!(!authoritative_empty_srv(&error));
     }
 
     #[test]
