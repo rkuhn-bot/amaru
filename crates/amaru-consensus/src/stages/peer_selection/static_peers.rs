@@ -149,11 +149,39 @@ impl PeerSelection {
             return None;
         }
         let previous = self.bound.get(candidate).copied().filter(|bound| *bound != peer)?;
+        // `peer` is only the first address. A later address that this answer still
+        // lists is the connection we already have, so the name stays there.
+        if self.alternatives(candidate, eff).await.iter().any(|(_, addr)| *addr == previous) {
+            return None;
+        }
         self.bound.remove(candidate);
         if self.is_static_peer(&previous, eff).await {
             return None;
         }
         Some(previous)
+    }
+
+    /// Whether `peer` is already the connection opened for `candidate`.
+    fn address_covers(&self, candidate: &PeerCandidate, peer: Peer) -> bool {
+        let named = self.bound.get(candidate).copied() == Some(peer);
+        match self.outbound_peers.get(&peer) {
+            Some(OutboundIntent::Dialing { candidate: dialled, .. }) if dialled == candidate => true,
+            Some(OutboundIntent::Connected(bearer)) if &bearer.candidate == candidate => true,
+            Some(OutboundIntent::Dialing { .. } | OutboundIntent::Connected(_)) | None => named,
+        }
+    }
+
+    /// An address of this answer that already carries the name.
+    pub(super) async fn listed_cover(
+        &self,
+        candidate: &PeerCandidate,
+        eff: &Effects<PeerSelectionMsg>,
+    ) -> Option<Peer> {
+        self.alternatives(candidate, eff)
+            .await
+            .into_iter()
+            .map(|(_, peer)| peer)
+            .find(|peer| self.address_covers(candidate, *peer))
     }
 
     /// A configured hostname no longer resolves to this socket.
@@ -237,14 +265,8 @@ impl PeerSelection {
             // A later address covers this name when the name is bound to it, or that dial
             // was opened for the name. Another peer's dial of the same socket does not.
             let named = self.bound.get(&candidate).copied();
-            let covered = alternatives.iter().map(|(_, peer)| *peer).find(|peer| {
-                let outbound = match self.outbound_peers.get(peer) {
-                    Some(OutboundIntent::Dialing { candidate: dialled, .. }) => dialled == &candidate,
-                    Some(OutboundIntent::Connected(bearer)) => bearer.candidate == candidate,
-                    None => false,
-                };
-                outbound || named == Some(*peer)
-            });
+            let covered =
+                alternatives.iter().map(|(_, peer)| *peer).find(|peer| self.address_covers(&candidate, *peer));
             let peer = covered.or_else(|| alternatives.first().map(|(_, peer)| *peer)).or(named);
             let outbound = peer.and_then(|peer| self.outbound_peers.get(&peer));
             let (outbound_dialing, outbound_connected) = match outbound {
