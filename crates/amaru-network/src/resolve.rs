@@ -41,7 +41,7 @@ use std::{
 
 use amaru_kernel::{DnsName, Peer, PeerCandidate};
 use amaru_observability::warn;
-use amaru_ouroboros::{HOST_LOOKUP_TTL, LookupResult, NON_SRV_PRIORITY, Resolver, ResolverAdmit};
+use amaru_ouroboros::{HOST_LOOKUP_TTL, LookupClass, LookupResult, NON_SRV_PRIORITY, Resolver, ResolverAdmit};
 use amaru_pure_stage::BoxFuture;
 use hickory_resolver::{
     TokioResolver,
@@ -176,7 +176,9 @@ enum NameQuery {
         record_ttls: Vec<Duration>,
     },
     /// The name is absent or has no address records. Fall back to `getaddrinfo`.
-    Missing,
+    Missing {
+        class: LookupClass,
+    },
     /// Timeout or a server failure. Do not fall back.
     Failed {
         reason: String,
@@ -193,7 +195,7 @@ async fn resolve_hostname<C: host_gate::MonoClock>(
     let started = Instant::now();
     let query = query_hickory(dns, host, port).await;
     let fallback = match &query {
-        NameQuery::Missing => {
+        NameQuery::Missing { .. } => {
             let left = hosts.budget().saturating_sub(started.elapsed());
             if left.is_zero() { None } else { Some(hosts.resolve_within(host, port, admit, left).await) }
         }
@@ -260,7 +262,12 @@ fn combine_families(v6: FamilyAnswer, v4: FamilyAnswer) -> NameQuery {
             FamilyAnswer::Records { .. } | FamilyAnswer::NxDomain | FamilyAnswer::NoData => {}
         }
     }
-    NameQuery::Missing
+    let class = if matches!(v6, FamilyAnswer::NoData) || matches!(v4, FamilyAnswer::NoData) {
+        LookupClass::NoData
+    } else {
+        LookupClass::NxDomain
+    };
+    NameQuery::Missing { class }
 }
 
 enum FamilyQuery {
@@ -321,9 +328,18 @@ fn decide(host: &str, port: u16, query: NameQuery, fallback: Option<HostLookup>)
     let candidate = format!("{host}:{port}");
     match query {
         NameQuery::Answer { addrs, ttl, record_ttls } => answer_result(&candidate, addrs, ttl, record_ttls),
-        NameQuery::Missing => match fallback {
-            Some(lookup) => host_result(lookup),
-            None => LookupResult::failed(candidate, host_gate::TIMEOUT_REASON),
+        NameQuery::Missing { class } => match fallback {
+            Some(lookup) => {
+                let result = host_result(lookup);
+                if result.alternatives.is_empty() {
+                    let reason =
+                        result.failure.map(|failure| failure.reason).unwrap_or_else(|| "no viable address".to_string());
+                    LookupResult::failed(candidate, reason).with_class(class)
+                } else {
+                    result
+                }
+            }
+            None => LookupResult::failed(candidate, host_gate::TIMEOUT_REASON).with_class(class),
         },
         NameQuery::Failed { reason } => LookupResult::failed(candidate, reason),
     }
@@ -355,6 +371,7 @@ struct SrvChoice {
     priority: u16,
     port: u16,
     target: String,
+    ttl: Duration,
 }
 
 impl SrvChoice {
@@ -372,7 +389,8 @@ fn srv_choice(record: &Record) -> Option<SrvChoice> {
     }
     let target = srv.target.to_string();
     let target = target.trim_end_matches('.').to_string();
-    let choice = SrvChoice { priority: srv.priority, port: srv.port, target };
+    let choice =
+        SrvChoice { priority: srv.priority, port: srv.port, target, ttl: Duration::from_secs(u64::from(record.ttl)) };
     choice.is_usable().then_some(choice)
 }
 
@@ -396,19 +414,33 @@ async fn resolve_srv<C: host_gate::MonoClock>(
     let query = cardano_srv_name(name);
     let lookup = match dns.srv_lookup(query.as_str()).await {
         Ok(lookup) => lookup,
+        Err(error) if error.is_nx_domain() => {
+            return LookupResult::failed(query, error.to_string()).with_class(LookupClass::NxDomain);
+        }
+        Err(error) if error.is_no_records_found() => {
+            return LookupResult::failed(query, error.to_string()).with_class(LookupClass::NoData);
+        }
         Err(error) => return LookupResult::failed(query, error.to_string()),
     };
     let records = ordered_usable_srv(lookup.answers().iter().filter_map(srv_choice));
+    if records.is_empty() {
+        return LookupResult::failed(query, "no viable SRV address").with_class(LookupClass::NoData);
+    }
+    let record_ttls = records.iter().map(|record| record.ttl).collect();
     let mut peers = Vec::new();
     let mut seen = BTreeSet::new();
-    for record in records {
+    for record in &records {
         if let HostLookup::Found(peer) = resolve_host(hosts, &record.target, record.port, admit).await
             && seen.insert(peer)
         {
             peers.push((record.priority, peer));
         }
     }
-    if peers.is_empty() { LookupResult::failed(query, "no viable SRV address") } else { LookupResult::addresses(peers) }
+    if peers.is_empty() {
+        LookupResult::failed(query, "no viable SRV address")
+    } else {
+        LookupResult::addresses(peers).with_record_ttls(record_ttls)
+    }
 }
 
 /// A literal address skips `getaddrinfo`. A hostname uses the same admission as a host candidate.
@@ -489,7 +521,7 @@ mod tests {
     #[test]
     fn two_empty_families_fall_back() {
         let query = combine_families(FamilyAnswer::NxDomain, FamilyAnswer::NoData);
-        assert!(matches!(query, NameQuery::Missing));
+        assert!(matches!(query, NameQuery::Missing { class: LookupClass::NoData }));
     }
 
     fn v4(octet: u8, port: u16) -> SocketAddr {
@@ -546,11 +578,11 @@ mod tests {
     #[test]
     fn srv_records_are_tried_in_priority_order_skipping_unavailable() {
         let records = ordered_usable_srv([
-            SrvChoice { priority: 10, port: 3001, target: "b.example".into() },
-            SrvChoice { priority: 0, port: 3001, target: "a.example".into() },
-            SrvChoice { priority: 0, port: 0, target: "skip-port.example".into() },
-            SrvChoice { priority: 5, port: 3001, target: ".".into() },
-            SrvChoice { priority: 1, port: 3001, target: String::new() },
+            SrvChoice { priority: 10, port: 3001, target: "b.example".into(), ttl: std::time::Duration::ZERO },
+            SrvChoice { priority: 0, port: 3001, target: "a.example".into(), ttl: std::time::Duration::ZERO },
+            SrvChoice { priority: 0, port: 0, target: "skip-port.example".into(), ttl: std::time::Duration::ZERO },
+            SrvChoice { priority: 5, port: 3001, target: ".".into(), ttl: std::time::Duration::ZERO },
+            SrvChoice { priority: 1, port: 3001, target: String::new(), ttl: std::time::Duration::ZERO },
         ]);
         assert_eq!(records.iter().map(|r| r.target.as_str()).collect::<Vec<_>>(), vec!["a.example", "b.example"]);
     }
@@ -574,10 +606,30 @@ mod tests {
     #[test]
     fn a_missing_name_uses_the_getaddrinfo_answer() {
         let peer = Peer::try_from(v4(8, 3001)).unwrap();
-        let result = decide("missing.example", 3001, NameQuery::Missing, Some(HostLookup::Found(peer)));
+        let result = decide(
+            "missing.example",
+            3001,
+            NameQuery::Missing { class: LookupClass::NxDomain },
+            Some(HostLookup::Found(peer)),
+        );
         assert_eq!(result.alternatives, vec![(NON_SRV_PRIORITY, peer)]);
         assert_eq!(result.ttl, Some(HOST_LOOKUP_TTL));
         assert!(result.record_ttls.is_empty());
+    }
+
+    #[test]
+    fn a_missing_name_whose_fallback_fails_keeps_the_dns_class() {
+        let result = decide(
+            "missing.example",
+            3001,
+            NameQuery::Missing { class: LookupClass::NxDomain },
+            Some(HostLookup::Failed {
+                candidate: "missing.example:3001".into(),
+                reason: "name or service not known".into(),
+            }),
+        );
+        assert!(result.alternatives.is_empty());
+        assert_eq!(result.failure.as_ref().map(|failure| failure.class), Some(LookupClass::NxDomain));
     }
 
     #[test]

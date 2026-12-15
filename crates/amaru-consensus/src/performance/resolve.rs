@@ -38,7 +38,8 @@ use std::{
 use amaru_kernel::{Peer, PeerCandidate};
 use amaru_observability::{info, warn};
 use amaru_ouroboros::{
-    LookupResult, NON_SRV_PRIORITY, PeerResolutions, ResolutionTime, ResolutionsWriter, ResolverAdmit, ResolverResource,
+    LookupClass, LookupResult, NON_SRV_PRIORITY, PeerResolutions, ResolutionTime, ResolutionsWriter, ResolverAdmit,
+    ResolverResource,
 };
 use amaru_pure_stage::{BoxFuture, DurationDist, ExternalEffectAPI, Instant, Resources, SendData};
 
@@ -101,14 +102,17 @@ pub struct ResolvePeerCandidateResult {
     pub candidate: PeerCandidate,
     pub origin: PeerSource,
     pub peer: Option<Peer>,
+    pub failure: Option<LookupClass>,
+    pub recheck_after: Option<Duration>,
 }
 
 /// Resolve a [`PeerCandidate`] that is not already a [`PeerCandidate::Socket`].
 ///
 /// The airlock is acked immediately via [`amaru_pure_stage::Effects::detach`]; the mapped
 /// [`ResolvePeerCandidateResult`] is later enqueued on the calling stage. The full alternative
-/// list is recorded before that result is returned. An empty answer does not clear a previous
-/// success, and this result is still `peer: None` for the empty answer. The resolution event
+/// list is recorded before that result is returned. An empty `NOERROR` clears the previous
+/// row. Any other failure leaves it. The result is still `peer: None` when there is no
+/// address. The resolution event
 /// is emitted here, once, before that result is returned.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ResolvePeerCandidate {
@@ -145,8 +149,21 @@ impl ExternalEffectAPI for ResolvePeerCandidate {
                     reason = failure.reason.as_str(),
                 );
             }
-            record(&resources, this.candidate.clone(), lookup.alternatives);
-            ResolvePeerCandidateResult { candidate: this.candidate, origin: this.origin, peer }
+            let failure = lookup.failure.as_ref().map(|failure| failure.class);
+            if failure == Some(LookupClass::NoData) {
+                record(&resources, this.candidate.clone(), Vec::new());
+            } else if failure.is_none() {
+                record(&resources, this.candidate.clone(), lookup.alternatives.clone());
+            }
+            let recheck_after = (this.origin == PeerSource::Static).then(|| match failure {
+                Some(class) => next_failure_wait(class, previous_wait(&resources, &this.candidate)),
+                None => answer_validity(&lookup),
+            });
+            if this.origin == PeerSource::Static {
+                let stored = if failure.is_some() { recheck_after.unwrap_or_default() } else { Duration::ZERO };
+                note_wait(&resources, this.candidate.clone(), stored);
+            }
+            ResolvePeerCandidateResult { candidate: this.candidate, origin: this.origin, peer, failure, recheck_after }
         })
     }
 }
@@ -373,6 +390,75 @@ fn record(resources: &Resources, candidate: PeerCandidate, alternatives: Vec<(u1
     installed.writer.record(candidate, alternatives);
 }
 
+const MIN_RECHECK: Duration = Duration::from_secs(60);
+const MAX_RECHECK: Duration = Duration::from_secs(900);
+
+fn clip_recheck(wait: Duration) -> Duration {
+    wait.clamp(MIN_RECHECK, MAX_RECHECK)
+}
+
+/// How long a static answer stays current.
+///
+/// The lifetime is the longest record TTL, clipped to one minute and fifteen
+/// minutes. A lookup that has no record TTL uses its own lifetime the same way.
+fn answer_validity(lookup: &LookupResult) -> Duration {
+    let raw = lookup.record_ttls.iter().copied().max().or(lookup.ttl).unwrap_or(MIN_RECHECK);
+    clip_recheck(raw)
+}
+
+/// Next wait after a static lookup that produced no new addresses.
+///
+/// `NXDOMAIN` waits fifteen minutes. An empty `NOERROR` waits one minute. Any
+/// other error doubles the previous wait and adds five seconds, inside the
+/// same bounds. The first such error waits one minute.
+fn next_failure_wait(class: LookupClass, previous: Duration) -> Duration {
+    match class {
+        LookupClass::NxDomain => MAX_RECHECK,
+        LookupClass::NoData => MIN_RECHECK,
+        LookupClass::Other => clip_recheck(previous.saturating_mul(2) + Duration::from_secs(5)),
+    }
+}
+
+fn previous_wait(resources: &Resources, candidate: &PeerCandidate) -> Duration {
+    resources.get::<PeerResolutions>().ok().and_then(|table| table.previous_wait(candidate)).unwrap_or_default()
+}
+
+fn note_wait(resources: &Resources, candidate: PeerCandidate, wait: Duration) {
+    let Ok(installed) = resources.get::<ResolutionsWriterResource>() else {
+        return;
+    };
+    installed.writer.note_wait(candidate, wait);
+}
+
+fn note_valid_until(resources: &Resources, candidate: PeerCandidate, until: Instant) {
+    let Ok(installed) = resources.get::<ResolutionsWriterResource>() else {
+        return;
+    };
+    installed.writer.note_valid_until(candidate, resolution_time(until));
+}
+
+/// Store when a static answer should be looked up again.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct NoteValidUntilEffect {
+    candidate: PeerCandidate,
+    until: Instant,
+}
+
+impl NoteValidUntilEffect {
+    pub fn new(candidate: PeerCandidate, until: Instant) -> Self {
+        Self { candidate, until }
+    }
+}
+
+impl ExternalEffectAPI for NoteValidUntilEffect {
+    type Response = ();
+
+    fn run(self: Box<Self>, resources: Resources) -> BoxFuture<'static, Box<dyn SendData>> {
+        note_valid_until(&resources, self.candidate.clone(), self.until);
+        self.wrap_sync(())
+    }
+}
+
 /// The socket when `candidate` is already an address.
 ///
 /// Host and SRV names return [`None`]. [`QueryAlternativesEffect`] uses this for
@@ -386,7 +472,7 @@ pub fn literal_socket(candidate: &PeerCandidate) -> Option<Peer> {
 
 /// Record one resolution into the installed table.
 ///
-/// An empty list does not clear a previous row.
+/// An empty list clears the row. A failure does not call this.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn record_resolution(resources: &Resources, candidate: PeerCandidate, alternatives: Vec<(u16, Peer)>) {
     record(resources, candidate, alternatives);
@@ -410,7 +496,7 @@ mod tests {
     };
 
     use amaru_kernel::{DnsName, Peer, PeerCandidate};
-    use amaru_ouroboros::{LookupResult, PeerResolutions, Resolver, ResolverResource};
+    use amaru_ouroboros::{LookupClass, LookupResult, PeerResolutions, Resolver, ResolverResource};
     use amaru_pure_stage::{
         BoxFuture, Effects, ExternalEffectAPI, Instant, Resources, StageGraph, StageResponse,
         register_data_deserializer, register_effect_deserializer,
@@ -422,8 +508,8 @@ mod tests {
     use super::{
         AlternativesSnapshot, CandidateNamesSnapshot, NoteResolveFailureEffect, NoteResolveSuccessEffect,
         QueryAlternativesEffect, QueryCandidateNamesEffect, QueryResolveFailuresEffect, RESOLUTION_RETRY_DELAY,
-        ResolvePeerCandidate, ResolvePeerCandidateResult, RetainResolveFailuresEffect, install_peer_resolutions,
-        instant_of,
+        ResolvePeerCandidate, ResolvePeerCandidateResult, RetainResolveFailuresEffect, answer_validity,
+        install_peer_resolutions, instant_of, next_failure_wait,
     };
     use crate::performance::PeerSource;
 
@@ -500,6 +586,32 @@ mod tests {
         assert_eq!(snapshot, AlternativesSnapshot { candidate, alternatives: vec![(10, second), (0, first)] });
         let names = drive::<QueryCandidateNamesEffect>(&rt, &resources, QueryCandidateNamesEffect::new(first));
         assert_eq!(names, CandidateNamesSnapshot { peer: first, candidates: BTreeSet::from([host()]) });
+    }
+
+    #[test]
+    fn a_static_failure_waits_then_backs_off() {
+        assert_eq!(next_failure_wait(LookupClass::Other, Duration::ZERO), Duration::from_secs(60));
+        assert_eq!(next_failure_wait(LookupClass::Other, Duration::from_secs(60)), Duration::from_secs(125));
+        assert_eq!(next_failure_wait(LookupClass::Other, Duration::from_secs(125)), Duration::from_secs(255));
+        assert_eq!(next_failure_wait(LookupClass::Other, Duration::from_secs(255)), Duration::from_secs(515));
+        assert_eq!(next_failure_wait(LookupClass::Other, Duration::from_secs(515)), Duration::from_secs(900));
+        assert_eq!(next_failure_wait(LookupClass::NxDomain, Duration::from_secs(60)), Duration::from_secs(900));
+        assert_eq!(next_failure_wait(LookupClass::NoData, Duration::from_secs(900)), Duration::from_secs(60));
+    }
+
+    #[test]
+    fn answer_validity_is_the_longest_record_ttl_inside_the_bounds() {
+        let mut lookup = LookupResult::addresses(Vec::new()).with_record_ttls(vec![
+            Duration::from_secs(10),
+            Duration::from_secs(120),
+            Duration::from_secs(2_000),
+        ]);
+        assert_eq!(answer_validity(&lookup), Duration::from_secs(900));
+        lookup.record_ttls = vec![Duration::from_secs(30)];
+        assert_eq!(answer_validity(&lookup), Duration::from_secs(60));
+        lookup.record_ttls.clear();
+        lookup.ttl = Some(Duration::from_secs(180));
+        assert_eq!(answer_validity(&lookup), Duration::from_secs(180));
     }
 
     #[test]
