@@ -2431,10 +2431,6 @@ define_schemas! {
                         required peer: %amaru_kernel::Peer
                         required conn_id: u64
                     }
-                    /// A peer was removed from the manager
-                    public span REMOVE {
-                        required peer: %amaru_kernel::Peer
-                    }
                     /// A peer connection has died
                     public span CONNECTION_DIED {
                         required peer: %amaru_kernel::Peer

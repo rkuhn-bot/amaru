@@ -9149,24 +9149,6 @@
         "info"
       ]
     },
-    "amaru::protocols::manager::peer::REMOVE": {
-      "type": "object",
-      "properties": {
-        "peer": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "peer"
-      ],
-      "optional": [],
-      "additionalProperties": false,
-      "name": "remove",
-      "kind": "span",
-      "target": "amaru::protocols::manager::peer",
-      "description": "A peer was removed from the manager",
-      "public": true
-    },
     "amaru::protocols::manager::peer::SET_LOCAL_USE": {
       "type": "object",
       "properties": {

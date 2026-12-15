@@ -256,7 +256,7 @@ fn a_new_inbound_replaces_the_handshake_still_in_flight() {
 }
 
 #[test]
-fn remove_peer_closes_each_bearer_and_still_notifies() {
+fn disconnect_by_id_closes_each_bearer_and_still_notifies() {
     let mut sim = harness();
     virtual_children(&mut sim);
     let peer = Peer::for_test(4105);
@@ -268,16 +268,19 @@ fn remove_peer_closes_each_bearer_and_still_notifies() {
             ManagerMessage::Dialed(peer, outbound),
             handshake(peer, sim.connection.clone(), inbound, Role::Responder, false),
             handshake(peer, sim.extra.clone(), outbound, Role::Initiator, true),
-            ManagerMessage::RemovePeer(peer),
+            ManagerMessage::Disconnect(peer, inbound),
+            ManagerMessage::Disconnect(peer, outbound),
+            ManagerMessage::ConnectionDied(peer, inbound, Role::Responder),
+            ManagerMessage::ConnectionDied(peer, outbound, Role::Initiator),
         ],
     );
     sim.running.run(Run::skip_and_resolve()).assert_idle();
 
-    let at = observed_at(sim.running.now());
-    assert_eq!(
-        sim.recorder.closed(),
-        vec![(peer, inbound, CloseReason::LocalDisconnect, at), (peer, outbound, CloseReason::LocalDisconnect, at),]
-    );
+    let closed: Vec<_> =
+        sim.recorder.closed().into_iter().map(|(peer, conn_id, reason, _at)| (peer, conn_id, reason)).collect();
+    assert_eq!(closed, vec![(peer, inbound, CloseReason::BearerEnded), (peer, outbound, CloseReason::BearerEnded),]);
+    assert!(sim.connection_rx.drain().any(|msg| matches!(msg, ConnectionMessage::Disconnect)));
+    assert!(sim.extra_rx.drain().any(|msg| matches!(msg, ConnectionMessage::Disconnect)));
 }
 
 #[test]
@@ -711,9 +714,10 @@ fn connection_counts_follow_live_connections() {
                 peer_sharing: PeerSharing::Enabled,
                 caller: StageRef::blackhole(),
             },
-            // The remote side closes the inbound connection, then we drop the outbound peer.
+            // The remote side closes the inbound connection, then we disconnect the outbound bearer.
             ManagerMessage::ConnectionDied(inbound_peer, inbound_id, Role::Responder),
-            ManagerMessage::RemovePeer(outbound_peer),
+            ManagerMessage::Disconnect(outbound_peer, outbound_id),
+            ManagerMessage::ConnectionDied(outbound_peer, outbound_id, Role::Initiator),
         ],
     );
     sim.running.run(Run::skip_and_resolve()).assert_idle();
