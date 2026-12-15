@@ -46,7 +46,8 @@ use amaru_pure_stage::BoxFuture;
 use hickory_resolver::{
     TokioResolver,
     config::LookupIpStrategy,
-    proto::rr::{RData, Record},
+    lookup::Lookup,
+    proto::rr::{RData, Record, RecordType},
 };
 
 #[path = "host_gate.rs"]
@@ -202,23 +203,110 @@ async fn resolve_hostname<C: host_gate::MonoClock>(
     decide(host, port, query, fallback)
 }
 
-async fn query_hickory(dns: &TokioResolver, host: &str, port: u16) -> NameQuery {
-    let lookup = match tokio::time::timeout(host_gate::LOOKUP_DEADLINE, dns.lookup_ip(host)).await {
-        Ok(Ok(lookup)) => lookup,
-        Ok(Err(error)) if error.is_no_records_found() => return NameQuery::Missing,
-        Ok(Err(error)) => return NameQuery::Failed { reason: error.to_string() },
-        Err(_elapsed) => return NameQuery::Failed { reason: host_gate::TIMEOUT_REASON.to_string() },
+/// One family's lookup. A server failure is not an empty answer.
+enum FamilyAnswer {
+    Records { addrs: Vec<SocketAddr>, ttl: Duration, record_ttls: Vec<Duration> },
+    NxDomain,
+    NoData,
+    Failed(String),
+    TimedOut,
+}
+
+fn family_from_lookup(result: Result<Lookup, hickory_resolver::net::NetError>, port: u16) -> FamilyAnswer {
+    let lookup = match result {
+        Ok(lookup) => lookup,
+        Err(error) if error.is_nx_domain() => return FamilyAnswer::NxDomain,
+        Err(error) if error.is_no_records_found() => return FamilyAnswer::NoData,
+        Err(error) => return FamilyAnswer::Failed(error.to_string()),
     };
+    let mut addrs = Vec::new();
+    let mut record_ttls = Vec::new();
+    for record in lookup.answers() {
+        if let Some(ip) = record.data.ip_addr() {
+            addrs.push(SocketAddr::new(ip, port));
+            record_ttls.push(Duration::from_secs(u64::from(record.ttl)));
+        }
+    }
+    if addrs.is_empty() {
+        return FamilyAnswer::NoData;
+    }
     let ttl = lookup.valid_until().saturating_duration_since(Instant::now());
-    let record_ttls = lookup
-        .as_lookup()
-        .answers()
-        .iter()
-        .filter(|record| record.data.ip_addr().is_some())
-        .map(|record| Duration::from_secs(u64::from(record.ttl)))
-        .collect();
-    let addrs = lookup.iter().map(|ip| SocketAddr::new(ip, port)).collect::<Vec<_>>();
-    if addrs.is_empty() { NameQuery::Missing } else { NameQuery::Answer { addrs, ttl, record_ttls } }
+    FamilyAnswer::Records { addrs, ttl, record_ttls }
+}
+
+/// Addresses from either family are enough. A timeout or a server failure, with nothing
+/// usable from the other family, is a failure. Only two empty answers fall back.
+fn combine_families(v6: FamilyAnswer, v4: FamilyAnswer) -> NameQuery {
+    let mut addrs = Vec::new();
+    let mut record_ttls = Vec::new();
+    let mut ttl = None;
+    for family in [&v6, &v4] {
+        if let FamilyAnswer::Records { addrs: found, ttl: family_ttl, record_ttls: ttls } = family {
+            addrs.extend(found.iter().copied());
+            record_ttls.extend(ttls.iter().copied());
+            ttl = Some(ttl.map_or(*family_ttl, |kept: Duration| kept.min(*family_ttl)));
+        }
+    }
+    if let Some(ttl) = ttl
+        && !addrs.is_empty()
+    {
+        return NameQuery::Answer { addrs, ttl, record_ttls };
+    }
+    for family in [&v6, &v4] {
+        match family {
+            FamilyAnswer::Failed(reason) => return NameQuery::Failed { reason: reason.clone() },
+            FamilyAnswer::TimedOut => {
+                return NameQuery::Failed { reason: host_gate::TIMEOUT_REASON.to_string() };
+            }
+            FamilyAnswer::Records { .. } | FamilyAnswer::NxDomain | FamilyAnswer::NoData => {}
+        }
+    }
+    NameQuery::Missing
+}
+
+enum FamilyQuery {
+    V6(FamilyAnswer),
+    V4(FamilyAnswer),
+}
+
+/// A and AAAA run together. A family that has already answered is kept when the other
+/// one is still waiting at the deadline.
+async fn query_hickory(dns: &TokioResolver, host: &str, port: u16) -> NameQuery {
+    let host = host.to_string();
+    let v6_dns = dns.clone();
+    let v4_dns = dns.clone();
+    let v6_host = host.clone();
+    let mut tasks = tokio::task::JoinSet::new();
+    tasks.spawn(
+        async move { FamilyQuery::V6(family_from_lookup(v6_dns.lookup(v6_host, RecordType::AAAA).await, port)) },
+    );
+    tasks.spawn(async move { FamilyQuery::V4(family_from_lookup(v4_dns.lookup(host, RecordType::A).await, port)) });
+    let deadline = tokio::time::Instant::now() + host_gate::LOOKUP_DEADLINE;
+    let mut v6 = FamilyAnswer::TimedOut;
+    let mut v4 = FamilyAnswer::TimedOut;
+    let mut finished = 0;
+    while finished < 2 {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        match tokio::time::timeout(left, tasks.join_next()).await {
+            Ok(Some(Ok(FamilyQuery::V6(answer)))) => {
+                v6 = answer;
+                finished += 1;
+            }
+            Ok(Some(Ok(FamilyQuery::V4(answer)))) => {
+                v4 = answer;
+                finished += 1;
+            }
+            Ok(Some(Err(_))) => {
+                finished += 1;
+            }
+            Ok(None) | Err(_) => break,
+        }
+    }
+    tasks.abort_all();
+    combine_families(v6, v4)
 }
 
 fn decide(host: &str, port: u16, query: NameQuery, fallback: Option<HostLookup>) -> LookupResult {
@@ -368,6 +456,32 @@ mod tests {
     };
 
     use super::*;
+
+    fn family_v4(addr: &str) -> FamilyAnswer {
+        FamilyAnswer::Records {
+            addrs: vec![addr.parse().unwrap()],
+            ttl: Duration::from_secs(30),
+            record_ttls: vec![Duration::from_secs(30)],
+        }
+    }
+
+    #[test]
+    fn an_address_is_kept_when_the_other_family_times_out() {
+        let query = combine_families(FamilyAnswer::TimedOut, family_v4("1.2.3.4:3001"));
+        assert!(matches!(query, NameQuery::Answer { addrs, .. } if addrs.len() == 1));
+    }
+
+    #[test]
+    fn a_server_failure_does_not_fall_back_when_the_other_family_is_empty() {
+        let query = combine_families(FamilyAnswer::NoData, FamilyAnswer::Failed("servfail".to_string()));
+        assert!(matches!(query, NameQuery::Failed { reason } if reason == "servfail"));
+    }
+
+    #[test]
+    fn two_empty_families_fall_back() {
+        let query = combine_families(FamilyAnswer::NxDomain, FamilyAnswer::NoData);
+        assert!(matches!(query, NameQuery::Missing));
+    }
 
     fn v4(octet: u8, port: u16) -> SocketAddr {
         SocketAddr::from((Ipv4Addr::new(10, 0, 0, octet), port))
