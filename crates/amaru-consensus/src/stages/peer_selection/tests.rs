@@ -1210,6 +1210,44 @@ fn a_connected_later_address_covers_the_static_name() {
 }
 
 #[test]
+fn a_reresolve_keeps_a_later_address_that_is_still_listed() {
+    let head = TestPrep::peer("9.9.9.9:9");
+    let other = TestPrep::peer("8.8.8.8:8");
+    let name = relay();
+    let mut prep = test_prep(&[]);
+    prep.extra_static.insert(name.clone());
+    prep.state.target_upstream_peers = 1;
+    far_deadlines(&mut prep.state);
+    prep.resolutions.insert(name.clone(), vec![(NON_SRV_PRIORITY, head), (NON_SRV_PRIORITY, other)]);
+    prep.state.bound.insert(name.clone(), other);
+    prep.state.outbound_peers.insert(
+        other,
+        connected(other, ConnectionId::initial(), MiniProtocolUse::Diffusion, MiniProtocolUse::Diffusion),
+    );
+
+    let (running, _guards, _logs) = setup(
+        &prep,
+        PeerSelectionMsg::Resolved(ResolvePeerCandidateResult {
+            candidate: name.clone(),
+            origin: crate::performance::PeerSource::Static,
+            peer: Some(head),
+            failure: None,
+            recheck_after: None,
+        }),
+    );
+    assert!(dialer_sends(&running).is_empty(), "the head is not dialled over the live address");
+    assert!(!manager_sends(&running).iter().any(|msg| matches!(
+        msg,
+        ManagerMessage::SetLocalUse { peer, local_use, .. }
+            if *peer == other && *local_use == MiniProtocolUse::None
+    )));
+    let state = ps_state(&running);
+    assert_eq!(state.bound.get(&name).copied(), Some(other));
+    assert_eq!(wanted(&state, other), MiniProtocolUse::Diffusion);
+    assert!(!state.outbound_peers.contains_key(&head));
+}
+
+#[test]
 fn a_forgotten_head_dials_the_next_address() {
     let head = TestPrep::peer("9.9.9.9:9");
     let other = TestPrep::peer("8.8.8.8:8");
