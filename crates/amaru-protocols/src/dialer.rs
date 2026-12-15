@@ -14,23 +14,24 @@
 
 //! Outbound dials for peer selection.
 //!
-//! [`DialerMsg::Dial`] starts at most one connect per peer. [`DialerMsg::Cancel`] drops a
-//! queued dial, or marks a running connect cancelled. A wanted success is handed to the
-//! manager as [`ManagerMessage::Dialed`]. A wanted failure is written once. A cancelled
-//! success closes the socket and writes nothing.
+//! [`DialerMsg::Dial`] starts at most one dial per peer. The addresses of that dial are
+//! tried in order. The next address starts when the current one fails, and also while it
+//! is still open, 250ms after the attempt began. The first success is handed to the
+//! manager. A later success of the same dial closes its socket. [`DialerMsg::Cancel`]
+//! drops a queued dial, or marks a running connect cancelled.
 //!
-//! At most [`DEFAULT_PARALLEL_CONNECTION`] attempts run at once. A connect that runs longer
-//! than [`DEFAULT_CONNECTION_TIMEOUT`] fails.
+//! At most [`DEFAULT_PARALLEL_CONNECTION`] attempts run at once, across every dial. A
+//! connect that runs longer than [`DEFAULT_CONNECTION_TIMEOUT`] fails.
 
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     time::Duration,
 };
 
 use amaru_kernel::{Peer, PeerCandidate};
 use amaru_observability::{debug, info};
 use amaru_ouroboros::ConnectionId;
-use amaru_pure_stage::{Effects, Instant, StageRef};
+use amaru_pure_stage::{Effects, Instant, ScheduleId, StageRef};
 
 use crate::{
     manager::ManagerMessage,
@@ -40,6 +41,9 @@ use crate::{
 
 /// Maximum number of concurrent outbound connection attempts.
 pub const DEFAULT_PARALLEL_CONNECTION: usize = 10;
+
+/// How long an attempt may run before the next address is started beside it.
+const HAPPY_EYEBALLS: Duration = Duration::from_millis(250);
 
 /// How long one outbound TCP connect may run before it fails.
 pub const DEFAULT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(2);
@@ -87,6 +91,8 @@ pub enum DialerMsg {
     Cancel(Peer),
     /// A worker finished a connection attempt and is idle again.
     WorkerDone { head: Peer, peer: Peer, result: Result<ConnectionId, ConnectError>, worker: StageRef<DialJob> },
+    /// Start the next address of a dial that is still open.
+    Next { head: Peer },
 }
 
 /// One outbound connect. `head` is the peer selection dialled. `peer` is the address
@@ -97,19 +103,18 @@ pub struct DialJob {
     peer: Peer,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-enum DialPhase {
-    Queued,
-    Connecting,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 struct PeerDial {
-    phase: DialPhase,
     wanted: bool,
     id: DialId,
-    current: Peer,
+    /// Addresses not started yet, in the order they should be tried.
     rest: VecDeque<Peer>,
+    /// Connects that have started and have not finished.
+    open: BTreeSet<Peer>,
+    /// The timer that starts the next address while an earlier one is still open.
+    stagger: Option<ScheduleId>,
+    /// An outcome was already reported for this dial.
+    settled: bool,
 }
 
 /// Worker pool, connect timeout, and one dial per peer.
@@ -163,21 +168,24 @@ impl Dialer {
             }
         }
         if let Some(dial) = self.dials.get_mut(&peer) {
+            // A cancelled connect that is still open is taken over. Its remaining
+            // addresses stay the ones already queued.
             dial.wanted = true;
             dial.id = id;
-            if dial.phase == DialPhase::Queued {
-                dial.current = peer;
+            dial.settled = false;
+            if dial.open.is_empty() {
                 dial.rest = rest;
             }
             return None;
         }
         info!(protocols::manager::peer::CONNECT, peer);
-        self.dials.insert(peer, PeerDial { phase: DialPhase::Queued, wanted: true, id, current: peer, rest });
+        self.dials
+            .insert(peer, PeerDial { wanted: true, id, rest, open: BTreeSet::new(), stagger: None, settled: false });
         self.deferred.push_back(DialJob { head: peer, peer });
         None
     }
 
-    /// `peer` is the head of a dial, or any address that dial still has to try.
+    /// `peer` is the head of a dial, an address it has open, or one it still has to try.
     fn dial_head(&self, peer: &Peer) -> Option<Peer> {
         if self.dials.contains_key(peer) {
             return Some(*peer);
@@ -186,7 +194,7 @@ impl Dialer {
             return Some(job.head);
         }
         self.dials.iter().find_map(|(head, dial)| {
-            (dial.current == *peer || dial.rest.iter().any(|alt| alt == peer)).then_some(*head)
+            (dial.open.contains(peer) || dial.rest.iter().any(|alt| alt == peer)).then_some(*head)
         })
     }
 
@@ -196,8 +204,9 @@ impl Dialer {
 
     async fn on_cancel(&mut self, peer: Peer, eff: &Effects<DialerMsg>) {
         let Some(head) = self.dial_head(&peer) else { return };
-        let Some((phase, id)) = self.dials.get(&head).map(|dial| (dial.phase, dial.id)) else { return };
-        if phase == DialPhase::Queued {
+        let Some((open, id)) = self.dials.get(&head).map(|dial| (dial.open.is_empty(), dial.id)) else { return };
+        self.clear_stagger(head, eff).await;
+        if open {
             self.deferred.retain(|job| job.head != head);
             self.dials.remove(&head);
             self.report(DialReport::Dropped { id }, eff).await;
@@ -228,51 +237,100 @@ impl Dialer {
         result: Result<ConnectionId, ConnectError>,
         eff: &Effects<DialerMsg>,
     ) {
-        let Some((wanted, id, has_next)) =
-            self.dials.get(&head).map(|dial| (dial.wanted, dial.id, !dial.rest.is_empty()))
-        else {
+        let Some(dial) = self.dials.get_mut(&head) else {
             if let Ok(conn_id) = result {
                 close_socket(eff, peer, conn_id).await;
             }
             return;
         };
-        match (&result, wanted, has_next) {
-            (Ok(conn_id), true, _) => {
-                let conn_id = *conn_id;
-                self.dials.remove(&head);
+        dial.open.remove(&peer);
+        let wanted = dial.wanted;
+        let settled = dial.settled;
+        let id = dial.id;
+        match result {
+            Ok(conn_id) if wanted && !settled => {
+                dial.settled = true;
+                dial.rest.clear();
+                self.clear_stagger(head, eff).await;
                 eff.send(&self.manager, ManagerMessage::Dialed(peer, conn_id)).await;
                 self.report(DialReport::Established { id, peer, conn_id }, eff).await;
             }
-            (Ok(conn_id), false, _) => {
-                let conn_id = *conn_id;
-                self.dials.remove(&head);
+            Ok(conn_id) => {
                 close_socket(eff, peer, conn_id).await;
-                self.report(DialReport::Dropped { id }, eff).await;
             }
-            (Err(err), true, true) => {
+            Err(err) if wanted && !settled => {
                 info!(protocols::manager::peer::CONNECT_FAILED, peer, error = err.to_string());
-                let next = self.dials.get_mut(&head).and_then(|dial| {
-                    let next = dial.rest.pop_front()?;
-                    dial.current = next;
-                    dial.phase = DialPhase::Queued;
-                    Some(next)
-                });
-                if let Some(next) = next {
-                    record_connect_failed(eff, peer).await;
-                    self.deferred.push_back(DialJob { head, peer: next });
-                }
-            }
-            (Err(err), true, false) => {
-                info!(protocols::manager::peer::CONNECT_FAILED, peer, error = err.to_string());
-                self.dials.remove(&head);
                 record_connect_failed(eff, peer).await;
-                self.report(DialReport::Failed { id }, eff).await;
+                // A failure starts the next address at once, including "no route to host"
+                // and "network unreachable". The 250ms timer covers an attempt that is
+                // still open.
+                self.clear_stagger(head, eff).await;
+                self.queue_next(head);
             }
-            (Err(_), false, _) => {
-                self.dials.remove(&head);
-                self.report(DialReport::Dropped { id }, eff).await;
+            Err(_) => {}
+        }
+    }
+
+    /// The timer fired. Start the next address if this dial is still trying.
+    fn on_next(&mut self, head: Peer) {
+        if let Some(dial) = self.dials.get_mut(&head) {
+            dial.stagger = None;
+        }
+        let proceed = self.dials.get(&head).is_some_and(|dial| dial.wanted && !dial.settled && !dial.rest.is_empty());
+        if proceed {
+            self.queue_next(head);
+        }
+    }
+
+    fn queue_next(&mut self, head: Peer) {
+        loop {
+            let Some(next) = self.dials.get_mut(&head).and_then(|dial| dial.rest.pop_front()) else { return };
+            let already = self.deferred.iter().any(|job| job.head == head && job.peer == next)
+                || self.dials.get(&head).is_some_and(|dial| dial.open.contains(&next));
+            if !already {
+                self.deferred.push_back(DialJob { head, peer: next });
+                return;
             }
         }
+    }
+
+    async fn clear_stagger(&mut self, head: Peer, eff: &Effects<DialerMsg>) {
+        let pending = self.dials.get_mut(&head).and_then(|dial| dial.stagger.take());
+        if let Some(id) = pending {
+            eff.cancel_schedule(id).await;
+        }
+    }
+
+    async fn arm_stagger(&mut self, head: Peer, eff: &Effects<DialerMsg>) {
+        let arm = self
+            .dials
+            .get(&head)
+            .is_some_and(|dial| dial.wanted && !dial.settled && !dial.rest.is_empty() && dial.stagger.is_none());
+        if !arm {
+            return;
+        }
+        let id = eff.schedule_after(DialerMsg::Next { head }, HAPPY_EYEBALLS).await;
+        if let Some(dial) = self.dials.get_mut(&head) {
+            dial.stagger = Some(id);
+        }
+    }
+
+    /// Report once when every address has finished and none is waiting to start.
+    async fn finish_if_idle(&mut self, head: Peer, eff: &Effects<DialerMsg>) {
+        let Some(dial) = self.dials.get(&head) else { return };
+        if !dial.open.is_empty() || !dial.rest.is_empty() || self.deferred.iter().any(|job| job.head == head) {
+            return;
+        }
+        let id = dial.id;
+        let wanted = dial.wanted;
+        let settled = dial.settled;
+        self.clear_stagger(head, eff).await;
+        self.dials.remove(&head);
+        if settled {
+            return;
+        }
+        let report = if wanted { DialReport::Failed { id } } else { DialReport::Dropped { id } };
+        self.report(report, eff).await;
     }
 
     async fn report(&self, report: DialReport, eff: &Effects<DialerMsg>) {
@@ -283,22 +341,24 @@ impl Dialer {
     }
 
     async fn start(&mut self, job: DialJob, eff: &Effects<DialerMsg>) {
-        if !self.dials.get(&job.head).is_some_and(|dial| dial.wanted) {
+        if !self.dials.get(&job.head).is_some_and(|dial| dial.wanted && !dial.settled) {
             return;
         }
-        if let Some(dial) = self.dials.get_mut(&job.head) {
-            dial.phase = DialPhase::Connecting;
-            dial.current = job.peer;
+        let head = job.head;
+        if let Some(dial) = self.dials.get_mut(&head) {
+            dial.open.insert(job.peer);
         }
+        // The next address is timed from this attempt's start, before the worker runs.
+        self.arm_stagger(head, eff).await;
         if let Some(worker) = self.idle.pop() {
             eff.send(&worker, job).await;
-            return;
+        } else {
+            let name = format!("connect-worker-{}", self.workers_created);
+            let build = eff.stage(name, worker_stage).await;
+            let worker = eff.wire_up(build, Worker::new(eff.me(), self.connection_timeout)).await;
+            self.workers_created += 1;
+            eff.send(&worker, job).await;
         }
-        let name = format!("connect-worker-{}", self.workers_created);
-        let build = eff.stage(name, worker_stage).await;
-        let worker = eff.wire_up(build, Worker::new(eff.me(), self.connection_timeout)).await;
-        self.workers_created += 1;
-        eff.send(&worker, job).await;
     }
 
     /// Start queued peers while a connection slot is free.
@@ -311,20 +371,32 @@ impl Dialer {
     }
 }
 
-/// Dialer stage: one connect per peer, a bounded worker pool, and handover to the manager.
+/// Dialer stage: one dial per peer, a bounded worker pool, and handover to the manager.
 pub async fn stage(mut state: Dialer, msg: DialerMsg, eff: Effects<DialerMsg>) -> Dialer {
-    match msg {
+    let head = match msg {
         DialerMsg::Dial { id, peer, alternatives } => {
             if let Some(report) = state.on_dial(id, peer, alternatives) {
                 state.report(report, &eff).await;
             }
+            Some(peer)
         }
-        DialerMsg::Cancel(peer) => state.on_cancel(peer, &eff).await,
+        DialerMsg::Cancel(peer) => {
+            state.on_cancel(peer, &eff).await;
+            None
+        }
         DialerMsg::WorkerDone { head, peer, result, worker } => {
             state.on_worker_done(head, peer, result, worker, &eff).await;
+            Some(head)
         }
-    }
+        DialerMsg::Next { head } => {
+            state.on_next(head);
+            Some(head)
+        }
+    };
     state.pump(&eff).await;
+    if let Some(head) = head {
+        state.finish_if_idle(head, &eff).await;
+    }
     state
 }
 
@@ -606,7 +678,7 @@ mod tests {
         );
         running.run(Run::skip_wakeups());
         let state = running.get_state(&dialer).expect("dialer idle while the socket is open");
-        assert!(state.dials.get(&peer).is_some_and(|dial| dial.wanted && dial.phase == DialPhase::Connecting));
+        assert!(state.dials.get(&peer).is_some_and(|dial| dial.wanted && dial.open.contains(&peer)));
         running.complete_external(&worker, Ok::<ConnectionId, ConnectError>(conn_id));
         running.run(Run::skip_and_resolve()).assert_idle();
 
@@ -695,5 +767,32 @@ mod tests {
         assert_eq!(failed, vec![PeerCandidate::from(first), PeerCandidate::from(second)]);
         let state = running.get_state(&dialer).expect("dialer idle");
         assert!(state.dials.is_empty());
+    }
+
+    #[test]
+    fn the_next_address_starts_while_the_first_is_still_connecting() {
+        let timeout = Duration::from_secs(10);
+        let (network, dialer, _rx) = setup_connector(timeout);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut running = network.run(rt.handle());
+        running.breakpoint(
+            "connect",
+            |eff| matches!(eff, Effect::External { effect, .. } if effect.is::<ConnectEffect>()),
+        );
+        let first = Peer::for_test(4500);
+        let second = Peer::for_test(4501);
+        running.enqueue_msg(&dialer, [DialerMsg::Dial { id: DialId::new(1), peer: first, alternatives: vec![second] }]);
+        running.run(Run::skip_wakeups()).assert_breakpoint("connect");
+        // The connect is still open. Time does not advance while that worker is suspended,
+        // so the armed wakeup is what holds the next address back.
+        assert_eq!(running.next_wakeup(), Some(running.now() + HAPPY_EYEBALLS));
+        running.discard_breakpoint();
+        let _ = running.run(Run::until(running.now()));
+        let state = running.get_state(&dialer).expect("dialer");
+        let dial = state.dials.get(&first).expect("dial kept");
+        assert!(dial.open.contains(&first));
+        assert!(!dial.open.contains(&second));
+        assert!(dial.rest.contains(&second));
+        assert!(dial.stagger.is_some());
     }
 }
