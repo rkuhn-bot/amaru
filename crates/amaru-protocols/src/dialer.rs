@@ -163,6 +163,7 @@ impl Dialer {
             info!(protocols::manager::peer::CONNECT_DISCARDED, peer, reason = "already_connected_or_scheduled");
             return Some(DialReport::Dropped { id });
         }
+        let wanted_alts: BTreeSet<Peer> = alternatives.iter().copied().filter(|alt| *alt != peer).collect();
         let mut rest = VecDeque::new();
         for alt in alternatives {
             if alt != peer && !rest.contains(&alt) && !self.address_busy(&alt) {
@@ -171,20 +172,19 @@ impl Dialer {
         }
         // A cancelled connect that is still open is taken over. An address this dial
         // does not want is closed when it finishes, and the head is queued when it is
-        // not already connecting.
+        // not already connecting. An address the new attempt still lists stays open
+        // even though `address_busy` sees it on this dial.
         let start_head = if let Some(dial) = self.dials.get_mut(&peer) {
             dial.wanted = true;
             dial.id = id;
             dial.settled = false;
             let abandoned: Vec<Peer> =
-                dial.open.iter().copied().filter(|addr| *addr != peer && !rest.contains(addr)).collect();
+                dial.open.iter().copied().filter(|addr| *addr != peer && !wanted_alts.contains(addr)).collect();
             for addr in abandoned {
                 dial.open.remove(&addr);
                 dial.superseded.insert(addr);
             }
-            if dial.open.is_empty() {
-                dial.rest = std::mem::take(&mut rest);
-            }
+            dial.rest = std::mem::take(&mut rest);
             Some(!dial.open.contains(&peer))
         } else {
             None
@@ -431,6 +431,8 @@ pub async fn stage(mut state: Dialer, msg: DialerMsg, eff: Effects<DialerMsg>) -
             if let Some(report) = state.on_dial(id, peer, alternatives) {
                 state.report(report, &eff).await;
             }
+            // A takeover that kept the head's connect still has to time the next address.
+            state.arm_stagger(peer, &eff).await;
             Some(peer)
         }
         DialerMsg::Cancel(peer) => {
@@ -913,6 +915,91 @@ mod tests {
         running.complete_external(&first_worker, Ok::<ConnectionId, ConnectError>(first_conn));
         running.run(Run::skip_and_resolve()).assert_idle();
         assert_eq!(rx.drain().collect::<Vec<_>>(), vec![ManagerMessage::Dialed(first, first_conn)]);
+    }
+
+    #[test]
+    fn a_redial_keeps_an_address_it_still_wants() {
+        let timeout = Duration::from_secs(10);
+        let (network, dialer, mut rx) = setup_connector(timeout);
+        let closed: Arc<Mutex<Vec<ConnectionId>>> = Arc::default();
+        let seen = closed.clone();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut running = network.run(rt.handle());
+        running.breakpoint(
+            "connect",
+            |eff| matches!(eff, Effect::External { effect, .. } if effect.is::<ConnectEffect>()),
+        );
+        running.override_external_effect::<CloseEffect>(usize::MAX, move |effect| {
+            seen.lock().expect("closed sockets").push(effect.conn);
+            OverrideResult::handled(Ok(()))
+        });
+
+        let first = Peer::for_test(4620);
+        let second = Peer::for_test(4621);
+        let mut ids = ConnectionId::initial();
+        let second_conn = ids.get_and_increment();
+        running.enqueue_msg(&dialer, [DialerMsg::Dial { id: DialId::new(1), peer: first, alternatives: vec![second] }]);
+        running.run(Run::skip_wakeups()).assert_breakpoint("connect");
+        let started = running.now();
+        running.interpret_breakpoint();
+        assert!(running.skip_to_next_wakeup(Some(started + HAPPY_EYEBALLS)));
+        running.run(Run::skip_wakeups()).assert_breakpoint("connect");
+        let second_worker = {
+            let hit = running.breakpoint_effect();
+            let Effect::External { at_stage, .. } = hit.effect() else { panic!("expected connect effect") };
+            at_stage.clone()
+        };
+        running.interpret_breakpoint();
+        running.run(Run::skip_wakeups());
+
+        running.enqueue_msg(
+            &dialer,
+            [DialerMsg::Cancel(first), DialerMsg::Dial { id: DialId::new(2), peer: first, alternatives: vec![second] }],
+        );
+        running.run(Run::skip_wakeups());
+        {
+            let state = running.get_state(&dialer).expect("dialer");
+            let dial = state.dials.get(&first).expect("taken over");
+            assert!(dial.open.contains(&second), "the address this attempt still lists stays open");
+            assert!(!dial.superseded.contains(&second));
+        }
+
+        running.complete_external(&second_worker, Ok::<ConnectionId, ConnectError>(second_conn));
+        running.run(Run::skip_wakeups());
+        assert_eq!(rx.drain().collect::<Vec<_>>(), vec![ManagerMessage::Dialed(second, second_conn)]);
+        assert!(closed.lock().expect("closed sockets").is_empty());
+    }
+
+    #[test]
+    fn a_redial_tries_a_new_address_while_the_head_is_open() {
+        let timeout = Duration::from_secs(10);
+        let (network, dialer, _rx) = setup_connector(timeout);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut running = network.run(rt.handle());
+        running.breakpoint(
+            "connect",
+            |eff| matches!(eff, Effect::External { effect, .. } if effect.is::<ConnectEffect>()),
+        );
+
+        let first = Peer::for_test(4630);
+        let third = Peer::for_test(4631);
+        running.enqueue_msg(&dialer, [DialerMsg::Dial { id: DialId::new(1), peer: first, alternatives: Vec::new() }]);
+        running.run(Run::skip_wakeups()).assert_breakpoint("connect");
+        running.interpret_breakpoint();
+        running.run(Run::skip_wakeups());
+
+        running.enqueue_msg(
+            &dialer,
+            [DialerMsg::Cancel(first), DialerMsg::Dial { id: DialId::new(2), peer: first, alternatives: vec![third] }],
+        );
+        running.run(Run::skip_wakeups());
+        let started = running.now();
+        assert!(running.skip_to_next_wakeup(Some(started + HAPPY_EYEBALLS)));
+        running.run(Run::skip_wakeups()).assert_breakpoint("connect");
+        let hit = running.breakpoint_effect();
+        let Effect::External { effect, .. } = hit.effect() else { panic!("expected connect effect") };
+        let got = effect.cast_ref::<ConnectEffect>().expect("ConnectEffect");
+        assert_eq!(got.peer, third);
     }
 
     #[test]
