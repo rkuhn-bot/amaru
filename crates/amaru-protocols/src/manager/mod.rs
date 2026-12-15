@@ -51,7 +51,7 @@ pub enum ManagerMessage {
     /// Start one outbound connection attempt to the given peer.
     ///
     /// A failed attempt is written to the peer-tracking resource and is not retried.
-    /// After a successful session dies, peer selection issues a new `AddPeer`; the manager does not redial.
+    /// The manager does not redial after this attempt.
     AddPeer(Peer),
     /// Remove a peer and terminate all of its connections.
     RemovePeer(Peer),
@@ -161,7 +161,7 @@ impl ManagerMessage {
 /// one attempt. If it fails, the failure is written to the peer-tracking resource and the manager
 /// does not retry. After a successful connection and handshake, the bearer is written the same way.
 /// When the connection dies, the close is written and the manager does **not** redial. Peer
-/// selection decides whether to `AddPeer` again.
+/// selection asks the dialer for another connect.
 ///
 /// An already connected outbound socket is handed over with [`ManagerMessage::Dialed`]. The
 /// manager owns that socket from then on and starts the connection stage the same way as a
