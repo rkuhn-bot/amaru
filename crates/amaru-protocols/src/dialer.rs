@@ -142,39 +142,48 @@ impl Dialer {
         self.workers_created - self.idle.len()
     }
 
-    fn on_dial(&mut self, id: DialId, peer: Peer, alternatives: Vec<Peer>) {
+    fn on_dial(&mut self, id: DialId, peer: Peer, alternatives: Vec<Peer>) -> Option<DialReport> {
+        if let Some(dial) = self.dials.get(&peer)
+            && dial.wanted
+        {
+            info!(protocols::manager::peer::CONNECT_DISCARDED, peer, reason = "already_connected_or_scheduled");
+            return None;
+        }
+        // An address another dial already has is skipped. This head being that other
+        // dial is the whole dial: selection is told, instead of waiting out the
+        // lost-dial timer. A cancelled connect of this same head is taken over below.
+        if self.dial_head(&peer).is_some_and(|head| head != peer) {
+            info!(protocols::manager::peer::CONNECT_DISCARDED, peer, reason = "already_connected_or_scheduled");
+            return Some(DialReport::Dropped { id });
+        }
         let mut rest = VecDeque::new();
         for alt in alternatives {
-            if alt != peer && !rest.contains(&alt) {
+            if alt != peer && !rest.contains(&alt) && !self.address_busy(&alt) {
                 rest.push_back(alt);
             }
         }
         if let Some(dial) = self.dials.get_mut(&peer) {
-            if dial.wanted {
-                info!(protocols::manager::peer::CONNECT_DISCARDED, peer, reason = "already_connected_or_scheduled");
-                return;
-            }
             dial.wanted = true;
             dial.id = id;
             if dial.phase == DialPhase::Queued {
                 dial.current = peer;
                 dial.rest = rest;
             }
-            return;
-        }
-        if self.address_busy(&peer) || rest.iter().any(|alt| self.address_busy(alt)) {
-            info!(protocols::manager::peer::CONNECT_DISCARDED, peer, reason = "already_connected_or_scheduled");
-            return;
+            return None;
         }
         info!(protocols::manager::peer::CONNECT, peer);
         self.dials.insert(peer, PeerDial { phase: DialPhase::Queued, wanted: true, id, current: peer, rest });
         self.deferred.push_back(DialJob { head: peer, peer });
+        None
     }
 
     /// `peer` is the head of a dial, or any address that dial still has to try.
     fn dial_head(&self, peer: &Peer) -> Option<Peer> {
         if self.dials.contains_key(peer) {
             return Some(*peer);
+        }
+        if let Some(job) = self.deferred.iter().find(|job| job.peer == *peer) {
+            return Some(job.head);
         }
         self.dials.iter().find_map(|(head, dial)| {
             (dial.current == *peer || dial.rest.iter().any(|alt| alt == peer)).then_some(*head)
@@ -305,7 +314,11 @@ impl Dialer {
 /// Dialer stage: one connect per peer, a bounded worker pool, and handover to the manager.
 pub async fn stage(mut state: Dialer, msg: DialerMsg, eff: Effects<DialerMsg>) -> Dialer {
     match msg {
-        DialerMsg::Dial { id, peer, alternatives } => state.on_dial(id, peer, alternatives),
+        DialerMsg::Dial { id, peer, alternatives } => {
+            if let Some(report) = state.on_dial(id, peer, alternatives) {
+                state.report(report, &eff).await;
+            }
+        }
         DialerMsg::Cancel(peer) => state.on_cancel(peer, &eff).await,
         DialerMsg::WorkerDone { head, peer, result, worker } => {
             state.on_worker_done(head, peer, result, worker, &eff).await;
