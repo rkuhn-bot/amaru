@@ -1388,9 +1388,14 @@ impl PeerSelection {
     /// Forget a demotion once neither direction is still stopping.
     ///
     /// One bearer can leave the view while the other is lowered. Clearing the
-    /// hold at that moment lets promotion send Diffusion again.
+    /// hold at that moment lets promotion send Diffusion again. A retired
+    /// handshake stays dialling until the view lists it, and adopt uses this
+    /// hold to install that bearer cooled.
     fn forget_demotion(&mut self, peer: Peer) {
         if self.closing_bearer(peer) {
+            return;
+        }
+        if matches!(self.outbound_peers.get(&peer), Some(OutboundIntent::Dialing { conn: Some(_), .. })) {
             return;
         }
         self.demoted_until.remove(&peer);

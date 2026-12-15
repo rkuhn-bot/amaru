@@ -884,6 +884,57 @@ fn a_retired_handshake_stays_cool_when_it_appears() {
 }
 
 #[test]
+fn a_retired_handshake_stays_cool_when_its_inbound_leaves() {
+    let name = relay();
+    let old = TestPrep::peer("9.9.9.9:9");
+    let mut ids = ConnectionId::initial();
+    let inbound_id = ids.get_and_increment();
+    let outbound_id = ids.get_and_increment();
+    let mut prep = test_prep(&[]);
+    prep.extra_static.insert(name.clone());
+    prep.state.target_upstream_peers = 0;
+    far_deadlines(&mut prep.state);
+    prep.state.bound.insert(name.clone(), old);
+    let mut inbound = adopt(
+        &view_conn(old, inbound_id, ConnectionDirection::Inbound, MiniProtocolUse::Diffusion),
+        MiniProtocolUse::None,
+    );
+    inbound.local_use_sent_at = Some(sim_t0());
+    prep.state.inbound_peers.insert(old, inbound);
+    prep.state.outbound_peers.insert(
+        old,
+        OutboundIntent::Dialing {
+            id: amaru_protocols::dialer::DialId::new(3),
+            conn: Some(outbound_id),
+            since: sim_t0(),
+            candidate: name.clone(),
+        },
+    );
+    prep.state.demoted_until.insert(old, sim_t0() + Duration::from_secs(24 * 60 * 60));
+    let mut record = cold_inbound(old, outbound_id, true);
+    record.direction = ConnectionDirection::Outbound;
+    record.local_use = MiniProtocolUse::Diffusion;
+    prep.established_connections.push(record);
+
+    let (running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Tick);
+
+    match ps_state(&running).outbound_peers.get(&old) {
+        Some(OutboundIntent::Connected(bearer)) => {
+            assert_eq!(bearer.wanted, MiniProtocolUse::None);
+            assert_eq!(bearer.id, outbound_id);
+        }
+        other => panic!("handshake stayed cool, got {other:?}"),
+    }
+    assert!(ps_state(&running).demoted_until.contains_key(&old));
+    assert!(!ps_state(&running).inbound_peers.contains_key(&old));
+    assert!(!manager_sends(&running).iter().any(|msg| matches!(
+        msg,
+        ManagerMessage::SetLocalUse { peer, local_use, .. }
+            if *peer == old && *local_use == MiniProtocolUse::Diffusion
+    )));
+}
+
+#[test]
 fn a_failed_handshake_ends_the_opened_dial() {
     let peer = TestPrep::peer("9.9.9.9:9");
     let conn_id = ConnectionId::initial();
