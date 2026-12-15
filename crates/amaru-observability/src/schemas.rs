@@ -2576,6 +2576,7 @@ define_schemas! {
                     /// local_use ∈ {none, maintenance, diffusion}.
                     public span CONNECTED {
                         required peer: %amaru_kernel::Peer
+                        required candidate: %amaru_kernel::PeerCandidate
                         required conn_id: u64
                         required direction: String
                         required full_duplex: bool
@@ -2594,6 +2595,7 @@ define_schemas! {
                     public event DISCONNECTED {
                         levels: debug
                         required peer: %amaru_kernel::Peer
+                        required candidate: %amaru_kernel::PeerCandidate
                         required conn_id: u64
                         required direction: String
                         optional reason: String
@@ -2610,6 +2612,7 @@ define_schemas! {
                     public event ADDED {
                         levels: info
                         required peer: %amaru_kernel::Peer
+                        required candidate: %amaru_kernel::PeerCandidate
                         required was_banned: bool
                     }
                     /// A peer was not added to the outbound set.

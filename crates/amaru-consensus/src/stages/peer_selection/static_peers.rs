@@ -157,6 +157,7 @@ impl PeerSelection {
     /// Drop a socket that a configured hostname no longer resolves to.
     pub(super) async fn retire_replaced_static(&mut self, peer: Peer, eff: &Effects<PeerSelectionMsg>) {
         self.dial_holdoff.remove(&PeerCandidate::from(peer));
+        self.carried_dial.remove(&peer);
         self.demoted_until.remove(&peer);
         self.unbind_peer(&peer);
         let inbound = self.inbound_peers.remove(&peer);
