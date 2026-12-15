@@ -21,7 +21,7 @@ use std::{
     io,
     sync::{
         Arc,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
 };
 
@@ -75,4 +75,24 @@ pub fn install_termination_signals() -> io::Result<SignalState> {
     }
 
     Ok(SignalState { count })
+}
+
+/// Install a SIGHUP handler that sets a flag.
+///
+/// The handler only stores an atomic. The node runtime polls the flag and
+/// sends a message to the resolver stage. On platforms without SIGHUP the
+/// flag stays clear.
+pub fn install_reload_signal() -> io::Result<Arc<AtomicBool>> {
+    let flag = Arc::new(AtomicBool::new(false));
+    #[cfg(unix)]
+    {
+        let flag = Arc::clone(&flag);
+        // SAFETY: the handler only stores an atomic, which is async-signal-safe.
+        unsafe {
+            signal_hook::low_level::register(signal_hook::consts::SIGHUP, move || {
+                flag.store(true, Ordering::SeqCst);
+            })?;
+        }
+    }
+    Ok(flag)
 }
