@@ -362,6 +362,10 @@ pub struct PeerSelection {
     /// dial is here, so a forgotten head does not take it.
     #[serde(default)]
     dial_addresses: BTreeMap<amaru_protocols::dialer::DialId, BTreeSet<Peer>>,
+    /// A claim whose intent is gone. The dialer may still be connecting, so the addresses
+    /// stay taken until this time. A report before then releases the claim itself.
+    #[serde(default)]
+    dial_release_after: BTreeMap<amaru_protocols::dialer::DialId, Instant>,
 }
 
 impl PartialEq for PeerSelection {
@@ -394,6 +398,7 @@ impl PartialEq for PeerSelection {
             && self.forgotten == other.forgotten
             && self.dial_widths == other.dial_widths
             && self.dial_addresses == other.dial_addresses
+            && self.dial_release_after == other.dial_release_after
     }
 }
 
@@ -472,6 +477,7 @@ impl PeerSelection {
             forgotten: BTreeSet::new(),
             dial_widths: BTreeMap::new(),
             dial_addresses: BTreeMap::new(),
+            dial_release_after: BTreeMap::new(),
         }
     }
 
@@ -534,7 +540,8 @@ impl PeerSelection {
             if dialing {
                 if let Some(OutboundIntent::Dialing { id, .. }) = self.outbound_peers.get(&peer) {
                     let id = *id;
-                    self.release_dial(id);
+                    // Cancel does not stop a connect that has already started.
+                    self.defer_claim_release(id, now);
                 }
                 self.outbound_peers.remove(&peer);
                 self.unbind_peer(&peer);
@@ -568,6 +575,30 @@ impl PeerSelection {
 
     fn release_dial(&mut self, id: amaru_protocols::dialer::DialId) {
         self.dial_addresses.remove(&id);
+        self.dial_release_after.remove(&id);
+    }
+
+    /// The intent is gone and Cancel has been sent. Keep the addresses until the dialer
+    /// reports, and drop them after one connect timeout if that report never arrives.
+    fn defer_claim_release(&mut self, id: amaru_protocols::dialer::DialId, now: Instant) {
+        if self.dial_addresses.contains_key(&id) {
+            self.dial_release_after.insert(id, now + self.connection_timeout);
+        }
+    }
+
+    fn release_deferred_claims(&mut self, now: Instant) {
+        let due: Vec<_> = self.dial_release_after.iter().filter(|(_, at)| **at <= now).map(|(id, _)| *id).collect();
+        for id in due {
+            let live = self
+                .outbound_peers
+                .values()
+                .any(|intent| matches!(intent, OutboundIntent::Dialing { id: dial_id, .. } if *dial_id == id));
+            if live {
+                continue;
+            }
+            self.dial_release_after.remove(&id);
+            self.dial_addresses.remove(&id);
+        }
     }
 
     async fn start_dial(
@@ -594,8 +625,9 @@ impl PeerSelection {
         {
             addr
         } else {
+            // No free address. Holding this name must not stop the caller's later peers.
             self.hold_dial_many(requested, std::iter::once(candidate), now, DIAL_HOLDOFF);
-            return self.address_claimed(requested);
+            return true;
         };
         let alternatives: Vec<Peer> = addrs
             .into_iter()
@@ -1148,6 +1180,7 @@ impl PeerSelection {
     }
 
     async fn expire_lost_dials(&mut self, view: Option<&PeerView>, now: Instant, eff: &Effects<PeerSelectionMsg>) {
+        self.release_deferred_claims(now);
         let peers: Vec<(Peer, amaru_protocols::dialer::DialId, Instant, PeerCandidate, Option<ConnectionId>)> = self
             .outbound_peers
             .iter()
@@ -1234,7 +1267,8 @@ impl PeerSelection {
             // No socket yet. The dialer may still be walking this dial's addresses.
             if now >= since + self.dial_lost_after_for(id) {
                 let names = self.related_candidates(peer, eff).await;
-                self.release_dial(id);
+                // The worker may still be connecting. A report releases the claim; this is the backstop.
+                self.defer_claim_release(id, now);
                 self.outbound_peers.remove(&peer);
                 self.unbind_peer(&peer);
                 self.hold_dial_many(peer, names, now, DIAL_HOLDOFF);
