@@ -417,7 +417,7 @@ async fn start_initiator_with_configuration(
     let initiator_stage = initiator_network.wire_up(initiator_stage, initiator_manager);
     let dialer_stage = initiator_network.stage("dialer", dialer::stage);
     let dialer_stage =
-        initiator_network.wire_up(dialer_stage, dialer::Dialer::new(manager_config.connection_timeout, manager_ref));
+        initiator_network.wire_up(dialer_stage, dialer::Dialer::new(dialer::DEFAULT_CONNECTION_TIMEOUT, manager_ref));
     let manager_sender = initiator_network.input(initiator_stage);
     let dialer_sender = initiator_network.input(dialer_stage);
 

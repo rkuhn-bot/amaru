@@ -266,7 +266,7 @@ pub fn tm_send_type<'a, T: SendData>(from: &'a str, to: &'a str) -> TraceMatch<'
 /// Creates a `TraceMatch` for a `Send` effect where the message is of type `T`
 /// and satisfies the given predicate.
 ///
-/// This is useful when you want to assert the *kind* of message (e.g. `ManagerMessage::AddPeer`)
+/// This is useful when you want to assert the *kind* of message (e.g. `ManagerMessage::RemovePeer`)
 /// without caring about the exact payload (e.g. which random peer was chosen).
 pub fn tm_send_match<'a, T: SendData>(
     from: &'a str,
