@@ -91,8 +91,8 @@ pub enum DialerMsg {
     Cancel(Peer),
     /// A worker finished a connection attempt and is idle again.
     WorkerDone { head: Peer, peer: Peer, result: Result<ConnectionId, ConnectError>, worker: StageRef<DialJob> },
-    /// Start the next address of a dial that is still open.
-    Next { head: Peer },
+    /// The stagger timer fired. `generation` is the attempt that armed it.
+    Next { head: Peer, generation: u64 },
 }
 
 /// One outbound connect. `head` is the peer selection dialled. `peer` is the address
@@ -113,6 +113,9 @@ struct PeerDial {
     open: BTreeSet<Peer>,
     /// The timer that starts the next address while an earlier one is still open.
     stagger: Option<ScheduleId>,
+    /// The attempt that armed `stagger`. A timer already queued for an older attempt
+    /// carries the previous value and must not start another address.
+    stagger_gen: u64,
     /// An outcome was already reported for this dial.
     settled: bool,
     /// Connects left open by a dial this one replaced. Their result is not this dial's.
@@ -221,6 +224,7 @@ impl Dialer {
                 rest,
                 open: BTreeSet::new(),
                 stagger: None,
+                stagger_gen: 0,
                 settled: false,
                 superseded: BTreeSet::new(),
             },
@@ -324,7 +328,16 @@ impl Dialer {
     }
 
     /// The timer fired. Start the next address if this dial is still trying.
-    fn on_next(&mut self, head: Peer) {
+    ///
+    /// A failure can leave the previous timer already queued. That delivery belongs to
+    /// the attempt that failed. Clearing the timer armed for the attempt just started
+    /// would drop its 250ms gap and start the address after it immediately.
+    fn on_next(&mut self, head: Peer, generation: u64) {
+        let current =
+            self.dials.get(&head).is_some_and(|dial| dial.stagger.is_some() && dial.stagger_gen == generation);
+        if !current {
+            return;
+        }
         if let Some(dial) = self.dials.get_mut(&head) {
             dial.stagger = None;
         }
@@ -375,7 +388,13 @@ impl Dialer {
         if !arm {
             return;
         }
-        let id = eff.schedule_after(DialerMsg::Next { head }, HAPPY_EYEBALLS).await;
+        let Some(generation) = self.dials.get_mut(&head).map(|dial| {
+            dial.stagger_gen = dial.stagger_gen.wrapping_add(1);
+            dial.stagger_gen
+        }) else {
+            return;
+        };
+        let id = eff.schedule_after(DialerMsg::Next { head, generation }, HAPPY_EYEBALLS).await;
         if let Some(dial) = self.dials.get_mut(&head) {
             dial.stagger = Some(id);
         }
@@ -470,8 +489,8 @@ pub async fn stage(mut state: Dialer, msg: DialerMsg, eff: Effects<DialerMsg>) -
             state.on_worker_done(head, peer, result, worker, &eff).await;
             Some(head)
         }
-        DialerMsg::Next { head } => {
-            state.on_next(head);
+        DialerMsg::Next { head, generation } => {
+            state.on_next(head, generation);
             Some(head)
         }
     };
@@ -885,6 +904,72 @@ mod tests {
         assert!(dial.open.contains(&first));
         assert!(dial.open.contains(&second));
         assert!(!dial.rest.contains(&second));
+    }
+
+    /// The failure and the 250ms timer meet inside one turn. The failure starts the next
+    /// address. The timer that was already queued for the failed attempt must not start
+    /// the one after it, and must not drop the gap armed for the address just started.
+    #[test]
+    fn a_queued_timer_from_the_failed_attempt_does_not_skip_the_gap() {
+        let timeout = Duration::from_secs(10);
+        let (mut network, dialer, _rx) = setup_connector(timeout);
+        let recorder = install_tracking(&mut network);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut running = network.run(rt.handle());
+        running.breakpoint(
+            "connect",
+            |eff| matches!(eff, Effect::External { effect, .. } if effect.is::<ConnectEffect>()),
+        );
+        let first = Peer::for_test(4510);
+        let second = Peer::for_test(4511);
+        let third = Peer::for_test(4512);
+        running.enqueue_msg(
+            &dialer,
+            [DialerMsg::Dial { id: DialId::new(1), peer: first, alternatives: vec![second, third] }],
+        );
+        running.run(Run::skip_wakeups()).assert_breakpoint("connect");
+        let worker = {
+            let hit = running.breakpoint_effect();
+            let Effect::External { at_stage, .. } = hit.effect() else { panic!("expected connect effect") };
+            at_stage.clone()
+        };
+        running.interpret_breakpoint();
+        running.run(Run::skip_wakeups());
+        let failed_generation =
+            running.get_state(&dialer).expect("dialer").dials.get(&first).expect("dial").stagger_gen;
+        running.complete_external(
+            &worker,
+            Err::<ConnectionId, ConnectError>(ConnectError::new(first, "connection refused")),
+        );
+        running.run(Run::skip_wakeups()).assert_breakpoint("connect");
+        {
+            let hit = running.breakpoint_effect();
+            let Effect::External { effect, .. } = hit.effect() else { panic!("expected connect effect") };
+            let got = effect.cast_ref::<ConnectEffect>().expect("ConnectEffect");
+            assert_eq!(got.peer, second);
+        }
+        let started = running.now();
+        assert_eq!(running.next_wakeup(), Some(started + HAPPY_EYEBALLS));
+        running.interpret_breakpoint();
+        running.enqueue_msg(&dialer, [DialerMsg::Next { head: first, generation: failed_generation }]);
+        running.run(Run::skip_wakeups());
+
+        let state = running.get_state(&dialer).expect("dialer");
+        let dial = state.dials.get(&first).expect("dial kept");
+        assert!(dial.open.contains(&second));
+        assert!(!dial.open.contains(&third), "the failed attempt's timer started the address after the failure");
+        assert!(dial.rest.contains(&third));
+        assert!(dial.stagger.is_some(), "the gap for the address just started was dropped");
+        assert_ne!(dial.stagger_gen, failed_generation);
+        assert_eq!(running.next_wakeup(), Some(started + HAPPY_EYEBALLS));
+
+        assert!(running.skip_to_next_wakeup(Some(started + HAPPY_EYEBALLS)));
+        running.run(Run::skip_wakeups()).assert_breakpoint("connect");
+        let hit = running.breakpoint_effect();
+        let Effect::External { effect, .. } = hit.effect() else { panic!("expected connect effect") };
+        let got = effect.cast_ref::<ConnectEffect>().expect("ConnectEffect");
+        assert_eq!(got.peer, third);
+        assert_eq!(recorder.connect_failures().len(), 1);
     }
 
     #[test]
