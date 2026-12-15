@@ -1096,6 +1096,8 @@ impl PeerSelection {
         let bearer = DesiredBearer::cooling(conn_id, candidate, now);
         eff.send(&self.manager, ManagerMessage::SetLocalUse { peer, conn_id, local_use: MiniProtocolUse::None }).await;
         self.outbound_peers.insert(peer, OutboundIntent::Connected(bearer));
+        // A duplex inbound would otherwise promote this bearer. The hold lasts until it is dropped.
+        self.demoted_until.insert(peer, now + RETIRED_SOCKET_HOLD);
     }
 
     /// Returns whether a cooling bearer still needs `Disconnect` after this round.
