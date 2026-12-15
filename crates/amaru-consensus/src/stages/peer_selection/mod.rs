@@ -2070,6 +2070,8 @@ pub async fn stage(mut state: PeerSelection, msg: PeerSelectionMsg, eff: Effects
                 }
             } else if let Some(until) = state.suppress_until(peer, now) {
                 state.push_dial_holdoff(candidate, until);
+            } else if state.listed_cover(&candidate, &eff).await.is_some() {
+                // A later address of this answer already carries the name.
             } else {
                 state.start_dial(candidate, origin, peer, now, &eff, &mut budget).await;
             }
