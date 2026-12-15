@@ -340,6 +340,11 @@ impl Dialer {
     }
 
     fn queue_next(&mut self, head: Peer) {
+        // An earlier address for this dial is queued and has not started. Leave the
+        // following address where it is until that attempt is open.
+        if self.waiting_to_start(head) {
+            return;
+        }
         loop {
             let Some(next) = self.dials.get_mut(&head).and_then(|dial| dial.rest.pop_front()) else { return };
             let already = self.deferred.iter().any(|job| job.head == head && job.peer == next)
@@ -358,10 +363,15 @@ impl Dialer {
         }
     }
 
+    /// An address of `head` is queued and has not been given a connection slot.
+    fn waiting_to_start(&self, head: Peer) -> bool {
+        self.deferred.iter().any(|job| job.head == head)
+    }
+
     async fn arm_stagger(&mut self, head: Peer, eff: &Effects<DialerMsg>) {
         let arm = self.dials.get(&head).is_some_and(|dial| {
             dial.wanted && !dial.settled && !dial.rest.is_empty() && dial.stagger.is_none() && !dial.open.is_empty()
-        });
+        }) && !self.waiting_to_start(head);
         if !arm {
             return;
         }
@@ -527,6 +537,7 @@ mod tests {
     use crate::{
         network_effects::{CloseEffect, ConnectEffect, ConnectError},
         peer_tracking::InMemoryPeerTracking,
+        peer_tracking_effects::RecordConnectFailedEffect,
     };
 
     fn setup_connector(
@@ -1262,6 +1273,177 @@ mod tests {
             assert!(dial.open.contains(&head));
             assert!(dial.stagger.is_some());
             assert!(!state.deferred.iter().any(|job| job.peer == alt));
+        }
+    }
+
+    #[test]
+    fn a_failed_attempt_leaves_the_address_after_a_queued_one() {
+        let timeout = Duration::from_secs(10);
+        let (mut network, dialer, _rx) = setup_connector(timeout);
+        install_tracking(&mut network);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut running = network.run(rt.handle());
+        running.breakpoint(
+            "connect",
+            |eff| matches!(eff, Effect::External { effect, .. } if effect.is::<ConnectEffect>()),
+        );
+        running.override_external_effect::<RecordConnectFailedEffect>(usize::MAX, |_| OverrideResult::handled(()));
+
+        let fillers: Vec<_> = (0..DEFAULT_PARALLEL_CONNECTION - 1).map(|i| Peer::for_test(5100 + i as u16)).collect();
+        let head = Peer::for_test(5150);
+        let queued = Peer::for_test(5151);
+        let later = Peer::for_test(5152);
+        for &peer in &fillers {
+            running.enqueue_msg(&dialer, [DialerMsg::Dial { id: DialId::new(1), peer, alternatives: Vec::new() }]);
+        }
+        for _ in 0..DEFAULT_PARALLEL_CONNECTION - 1 {
+            running.run(Run::skip_wakeups()).assert_breakpoint("connect");
+            running.interpret_breakpoint();
+        }
+        running.enqueue_msg(
+            &dialer,
+            [DialerMsg::Dial { id: DialId::new(2), peer: head, alternatives: vec![queued, later] }],
+        );
+        running.run(Run::skip_wakeups()).assert_breakpoint("connect");
+        let started = running.now();
+        let head_worker = {
+            let hit = running.breakpoint_effect();
+            let Effect::External { at_stage, .. } = hit.effect() else { panic!("expected connect effect") };
+            at_stage.clone()
+        };
+        running.interpret_breakpoint();
+        assert!(running.skip_to_next_wakeup(Some(started + HAPPY_EYEBALLS)));
+        running.run(Run::skip_wakeups());
+        {
+            let state = running.get_state(&dialer).expect("dialer");
+            let dial = state.dials.get(&head).expect("head still open");
+            assert!(dial.open.contains(&head));
+            assert!(state.deferred.iter().any(|job| job.peer == queued));
+            assert!(dial.rest.contains(&later));
+            assert!(!state.deferred.iter().any(|job| job.peer == later));
+        }
+
+        running.complete_external(&head_worker, Err::<ConnectionId, ConnectError>(ConnectError::new(head, "refused")));
+        running.run(Run::skip_wakeups()).assert_breakpoint("connect");
+        {
+            let hit = running.breakpoint_effect();
+            let Effect::External { effect, .. } = hit.effect() else { panic!("expected connect effect") };
+            let got = effect.cast_ref::<ConnectEffect>().expect("ConnectEffect");
+            assert_eq!(got.peer, queued);
+        }
+        running.interpret_breakpoint();
+        running.run(Run::skip_wakeups());
+        {
+            let state = running.get_state(&dialer).expect("dialer");
+            let dial = state.dials.get(&head).expect("queued address is open");
+            assert!(dial.open.contains(&queued));
+            assert!(dial.rest.contains(&later));
+            assert!(dial.stagger.is_some(), "the following address waits out the gap");
+            assert!(!state.deferred.iter().any(|job| job.peer == later));
+        }
+        let gap = running.now();
+        assert_eq!(running.next_wakeup(), Some(gap + HAPPY_EYEBALLS));
+    }
+
+    #[test]
+    fn a_redial_does_not_queue_past_a_head_still_waiting() {
+        let timeout = Duration::from_secs(10);
+        let (network, dialer, _rx) = setup_connector(timeout);
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut running = network.run(rt.handle());
+        running.breakpoint(
+            "connect",
+            |eff| matches!(eff, Effect::External { effect, .. } if effect.is::<ConnectEffect>()),
+        );
+
+        let fillers: Vec<_> = (0..DEFAULT_PARALLEL_CONNECTION - 2).map(|i| Peer::for_test(5200 + i as u16)).collect();
+        let head = Peer::for_test(5250);
+        let kept = Peer::for_test(5251);
+        let later = Peer::for_test(5252);
+        let extra = Peer::for_test(5253);
+        for &peer in &fillers {
+            running.enqueue_msg(&dialer, [DialerMsg::Dial { id: DialId::new(1), peer, alternatives: Vec::new() }]);
+        }
+        let mut filler = None;
+        for _ in 0..DEFAULT_PARALLEL_CONNECTION - 2 {
+            running.run(Run::skip_wakeups()).assert_breakpoint("connect");
+            if filler.is_none() {
+                let hit = running.breakpoint_effect();
+                let Effect::External { at_stage, .. } = hit.effect() else { panic!("expected connect effect") };
+                filler = Some(at_stage.clone());
+            }
+            running.interpret_breakpoint();
+        }
+        let filler = filler.expect("filler");
+        running.enqueue_msg(&dialer, [DialerMsg::Dial { id: DialId::new(2), peer: head, alternatives: vec![kept] }]);
+        running.run(Run::skip_wakeups()).assert_breakpoint("connect");
+        let started = running.now();
+        let head_worker = {
+            let hit = running.breakpoint_effect();
+            let Effect::External { at_stage, .. } = hit.effect() else { panic!("expected connect effect") };
+            at_stage.clone()
+        };
+        running.interpret_breakpoint();
+        assert!(running.skip_to_next_wakeup(Some(started + HAPPY_EYEBALLS)));
+        running.run(Run::skip_wakeups()).assert_breakpoint("connect");
+        {
+            let hit = running.breakpoint_effect();
+            let Effect::External { effect, .. } = hit.effect() else { panic!("expected connect effect") };
+            let got = effect.cast_ref::<ConnectEffect>().expect("ConnectEffect");
+            assert_eq!(got.peer, kept);
+        }
+        running.interpret_breakpoint();
+        running.run(Run::skip_wakeups());
+        running.enqueue_msg(&dialer, [DialerMsg::Dial { id: DialId::new(1), peer: extra, alternatives: Vec::new() }]);
+        running.run(Run::skip_wakeups());
+        running.override_external_effect::<RecordConnectFailedEffect>(usize::MAX, |_| OverrideResult::handled(()));
+        running.complete_external(&head_worker, Err::<ConnectionId, ConnectError>(ConnectError::new(head, "refused")));
+        running.run(Run::skip_wakeups()).assert_breakpoint("connect");
+        {
+            let hit = running.breakpoint_effect();
+            let Effect::External { effect, .. } = hit.effect() else { panic!("expected connect effect") };
+            let got = effect.cast_ref::<ConnectEffect>().expect("ConnectEffect");
+            assert_eq!(got.peer, extra, "the freed slot is taken before the redial");
+        }
+        running.interpret_breakpoint();
+        running.run(Run::skip_wakeups());
+
+        running.enqueue_msg(
+            &dialer,
+            [
+                DialerMsg::Cancel(head),
+                DialerMsg::Dial { id: DialId::new(3), peer: head, alternatives: vec![kept, later] },
+            ],
+        );
+        running.run(Run::skip_wakeups());
+        {
+            let state = running.get_state(&dialer).expect("dialer");
+            let dial = state.dials.get(&head).expect("taken over");
+            assert!(dial.open.contains(&kept));
+            assert!(state.deferred.iter().any(|job| job.peer == head));
+            assert!(dial.rest.contains(&later));
+            assert!(dial.stagger.is_none(), "the next address waits until the new head is connecting");
+            assert!(!state.deferred.iter().any(|job| job.peer == later));
+        }
+        assert_eq!(running.next_wakeup(), None);
+
+        running.complete_external(&filler, Ok::<ConnectionId, ConnectError>(ConnectionId::initial()));
+        running.run(Run::skip_wakeups()).assert_breakpoint("connect");
+        {
+            let hit = running.breakpoint_effect();
+            let Effect::External { effect, .. } = hit.effect() else { panic!("expected connect effect") };
+            let got = effect.cast_ref::<ConnectEffect>().expect("ConnectEffect");
+            assert_eq!(got.peer, head);
+        }
+        running.interpret_breakpoint();
+        running.run(Run::skip_wakeups());
+        {
+            let state = running.get_state(&dialer).expect("dialer");
+            let dial = state.dials.get(&head).expect("head started");
+            assert!(dial.open.contains(&head));
+            assert!(dial.rest.contains(&later));
+            assert!(dial.stagger.is_some());
+            assert!(!state.deferred.iter().any(|job| job.peer == later));
         }
     }
 
