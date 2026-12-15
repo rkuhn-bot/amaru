@@ -416,7 +416,8 @@ async fn resolve_host<C: host_gate::MonoClock>(
             None => HostLookup::Empty,
         };
     }
-    hosts.resolve(host, port, admit).await
+    let budget = hosts.budget();
+    hosts.resolve_within(host, port, admit, budget).await
 }
 
 /// CIP-0155 query name from [`Resolver`](amaru_ouroboros::Resolver).
