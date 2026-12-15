@@ -555,18 +555,21 @@ impl PeerSelection {
         // was made for. A forgotten head is skipped so a later address is still tried.
         let listed = eff.external(QueryAlternativesEffect::new(candidate.clone())).await.alternatives;
         let addrs: Vec<Peer> = listed.into_iter().map(|(_, addr)| addr).collect();
-        let peer = if addrs.is_empty() {
-            if self.forgotten.contains(&peer) {
-                self.hold_dial_many(peer, std::iter::once(candidate), now, DIAL_HOLDOFF);
-                return false;
-            }
+        // The caller picked `peer`. Replace it only when that address is forgotten, and
+        // do not take an address another dial already owns.
+        let peer = if !self.forgotten.contains(&peer) {
             peer
-        } else if let Some(addr) = addrs.iter().copied().find(|addr| !self.forgotten.contains(addr)) {
+        } else if let Some(addr) =
+            addrs.iter().copied().find(|addr| !self.forgotten.contains(addr) && !self.outbound_peers.contains_key(addr))
+        {
             addr
         } else {
             self.hold_dial_many(peer, std::iter::once(candidate), now, DIAL_HOLDOFF);
             return false;
         };
+        if self.outbound_peers.contains_key(&peer) {
+            return false;
+        }
         let alternatives: Vec<Peer> =
             addrs.into_iter().filter(|addr| *addr != peer && !self.forgotten.contains(addr)).collect();
         let width = u32::try_from(alternatives.len().saturating_add(1)).unwrap_or(u32::MAX);
@@ -648,11 +651,17 @@ impl PeerSelection {
             if connected != peer
                 && let Some(intent) = self.outbound_peers.remove(&peer)
             {
+                let owned = match &intent {
+                    OutboundIntent::Dialing { candidate, .. } => Some(candidate.clone()),
+                    OutboundIntent::Connected(bearer) => Some(bearer.candidate.clone()),
+                };
                 self.outbound_peers.insert(connected, intent);
-                for bound in self.bound.values_mut() {
-                    if *bound == peer {
-                        *bound = connected;
-                    }
+                // Only the name this dial was opened for follows the socket. Another
+                // name that shared the head keeps its own binding.
+                if let Some(candidate) = owned
+                    && self.bound.get(&candidate).copied() == Some(peer)
+                {
+                    self.bound.insert(candidate, connected);
                 }
             }
             return;
