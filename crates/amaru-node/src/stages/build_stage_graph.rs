@@ -35,7 +35,7 @@ use amaru_ledger::state::volatile::VolatileFragment;
 use amaru_observability::{TraceContext, amaru::consensus::node::INITIALIZE, debug_span};
 use amaru_ouroboros::MempoolMsg;
 use amaru_protocols::{
-    manager,
+    dialer, manager,
     manager::{Manager, ManagerConfig, ManagerMessage, inbound_hard_limit},
 };
 use amaru_pure_stage::{DEFAULT_MAILBOX_SIZE, StageGraph, StageRef};
@@ -69,9 +69,9 @@ pub struct OpenedLedger {
 /// dial, and a single `Initialize` or `AddPeer`. `Tick` uses the priority mailbox.
 /// That burst is on the order of the allowed population, which the per-peer slots cover.
 ///
-/// One selection round sends at most `upstream + configured + downstream` manager commands.
-/// Those slots hold that round. The [`DEFAULT_MAILBOX_SIZE`] headroom holds lifecycle from
-/// live connections (`HandshakeComplete`, `Accepted`, `ConnectionResult`,
+/// One selection round sends at most `upstream + configured + downstream` commands.
+/// Those slots hold that round on the manager and on the dialer. The [`DEFAULT_MAILBOX_SIZE`]
+/// headroom holds lifecycle from live connections (`HandshakeComplete`, `Accepted`, `Dialed`,
 /// `ConnectionDied`) and `FetchBlocks`, `NewTip`, and `Listen`
 /// arriving in the same burst.
 fn peer_mailbox_size(upstream: usize, downstream: usize, static_peers: usize) -> usize {
@@ -102,6 +102,7 @@ pub fn build_stage_graph(
         static_peers.len(),
     );
     let manager = stage_graph.stage_with_mailbox_size("manager", manager::stage::<VolatileFragment>, peer_mailbox);
+    let dialer = stage_graph.stage_with_mailbox_size("dialer", dialer::stage, peer_mailbox);
     let peer_selection = stage_graph.stage_with_mailbox_size("peer_selection", peer_selection::stage, peer_mailbox);
     let peer_selection_ref = peer_selection.sender();
 
@@ -117,6 +118,7 @@ pub fn build_stage_graph(
         peer_selection,
         PeerSelection::new(
             manager.sender(),
+            dialer.sender(),
             config.target_upstream_peers,
             config.target_downstream_peers,
             config.peer_removal_cooldown,
@@ -260,6 +262,10 @@ pub fn build_stage_graph(
             .with_static_peers(static_sockets),
         )
         .without_state();
+    let _dialer = stage_graph.wire_up(
+        dialer,
+        amaru_protocols::dialer::Dialer::new(manager_config.connection_timeout, manager_stage.clone()),
+    );
     NodeStages { manager_stage, mempool_stage, forge_stage }
 }
 

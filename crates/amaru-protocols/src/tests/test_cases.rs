@@ -27,6 +27,8 @@ use tokio::{runtime::Handle, sync::Notify};
 
 use crate::{
     chainsync::ChainSyncInitiatorMsg,
+    dialer,
+    dialer::DialerMsg,
     manager,
     manager::{Manager, ManagerConfig, ManagerMessage},
     peer_tracking::InMemoryPeerTracking,
@@ -54,7 +56,7 @@ use crate::{
 async fn test_connect_initiator_responder() -> anyhow::Result<()> {
     setup_logging();
     let (responder, addr, responder_done) = start_responder().await?;
-    let (initiator, initiator_done, _, _) = start_initiator_at(addr).await?;
+    let (initiator, initiator_done, _, _, _) = start_initiator_at(addr).await?;
 
     wait_for_termination(responder_done, initiator_done).await?;
     check_state(initiator, responder)?;
@@ -67,7 +69,7 @@ async fn test_connect_v15_initiator_v14_responder() -> anyhow::Result<()> {
     setup_logging();
     let (responder, addr, responder_done) =
         start_responder_with_configuration(Configuration::responder().with_max_n2n_version(VersionNumber::V14)).await?;
-    let (initiator, initiator_done, _, _) = start_initiator_at(addr).await?;
+    let (initiator, initiator_done, _, _, _) = start_initiator_at(addr).await?;
 
     wait_for_termination(responder_done, initiator_done).await?;
     check_state(initiator, responder)?;
@@ -80,13 +82,13 @@ async fn test_connect_v15_initiator_v14_responder() -> anyhow::Result<()> {
 async fn test_peer_sharing_off_is_negotiated_off() -> anyhow::Result<()> {
     setup_logging();
     let (_responder, addr, _responder_done) = start_responder().await?;
-    let (_initiator, _initiator_done, _, tracking) =
+    let (_initiator, _initiator_done, _, _, tracking) =
         start_initiator_with_configuration(Configuration::initiator().with_addr(addr).without_peer_sharing()).await?;
     assert!(!wait_for_established(&tracking).await?.advertisable, "peer sharing negotiated on");
 
     let (_responder, addr, _responder_done) =
         start_responder_with_configuration(Configuration::responder().without_peer_sharing()).await?;
-    let (_initiator, _initiator_done, _, tracking) = start_initiator_at(addr).await?;
+    let (_initiator, _initiator_done, _, _, tracking) = start_initiator_at(addr).await?;
     assert!(!wait_for_established(&tracking).await?.advertisable, "responder off, peer sharing negotiated on");
     Ok(())
 }
@@ -96,7 +98,7 @@ async fn test_peer_sharing_off_is_negotiated_off() -> anyhow::Result<()> {
 async fn test_peer_sharing_is_negotiated_on_by_default() -> anyhow::Result<()> {
     setup_logging();
     let (_responder, addr, _responder_done) = start_responder().await?;
-    let (_initiator, _initiator_done, _, tracking) = start_initiator_at(addr).await?;
+    let (_initiator, _initiator_done, _, _, tracking) = start_initiator_at(addr).await?;
     assert!(wait_for_established(&tracking).await?.advertisable, "peer sharing negotiated off");
     Ok(())
 }
@@ -106,7 +108,7 @@ async fn test_connect_initiator_reconnection() -> anyhow::Result<()> {
     setup_logging();
     let addr = ephemeral_localhost_addr()?;
     tracing::info!("starting test at address {}", addr);
-    let (initiator, initiator_done, initiator_sender, _) = start_initiator_with_configuration(
+    let (initiator, initiator_done, _, initiator_sender, _) = start_initiator_with_configuration(
         Configuration::initiator().with_addr(addr).with_reconnect_delay(Duration::from_millis(500)),
     )
     .await?;
@@ -114,7 +116,7 @@ async fn test_connect_initiator_reconnection() -> anyhow::Result<()> {
     tokio::time::sleep(Duration::from_millis(500)).await;
     let (responder, responder_done) = start_responder_at(addr).await?;
     let peer = Peer::try_from(addr).expect("test listen address is a peer");
-    initiator_sender.send(ManagerMessage::AddPeer(peer)).await.unwrap();
+    initiator_sender.send(DialerMsg::Dial(peer)).await.unwrap();
     wait_for_termination(responder_done, initiator_done).await?;
     check_state(initiator, responder)?;
 
@@ -129,7 +131,7 @@ async fn test_connect_initiator_reconnection_on_responder_restart() -> anyhow::R
     // the initiator doesn't start synchronizing right away
     let (responder, addr, _) =
         start_responder_with_configuration(Configuration::responder().with_slow_manager()).await?;
-    let (initiator, initiator_done, initiator_sender, _) = start_initiator_with_configuration(
+    let (initiator, initiator_done, _, initiator_sender, _) = start_initiator_with_configuration(
         Configuration::initiator()
             .with_addr(addr)
             .with_reconnect_delay(Duration::from_millis(1000))
@@ -149,7 +151,7 @@ async fn test_connect_initiator_reconnection_on_responder_restart() -> anyhow::R
     let responder_configuration = Configuration::responder().with_addr(addr);
     let (responder, _, responder_done) = start_responder_with_configuration(responder_configuration).await?;
     let peer = Peer::try_from(addr).expect("test listen address is a peer");
-    initiator_sender.send(ManagerMessage::AddPeer(peer)).await.unwrap();
+    initiator_sender.send(DialerMsg::Dial(peer)).await.unwrap();
 
     // Both the initiator and the responder should eventually terminate with the same state
     tracing::info!("wait for termination");
@@ -174,9 +176,11 @@ async fn test_accept_stage_supervised_restart() -> anyhow::Result<()> {
     // When the accept fails, the supervision will send Listen again, restarting the listener.
     let (responder, addr, responder_done) =
         start_responder_with_failing_accept(Configuration::responder(), 1, 1).await?;
+    // `Listen` restarts the socket the responder already bound. Dial once that socket is up.
+    tokio::time::sleep(Duration::from_millis(100)).await;
 
     // Start an initiator that will connect to the responder
-    let (initiator, initiator_done, _, _) = start_initiator_with_configuration(
+    let (initiator, initiator_done, _, _, _) = start_initiator_with_configuration(
         Configuration::initiator()
             .with_addr(addr)
             .with_reconnect_delay(Duration::from_millis(500))
@@ -204,7 +208,7 @@ async fn test_accept_stage_supervised_restart() -> anyhow::Result<()> {
 async fn connection_steps_down_through_maintenance_and_is_removed() -> anyhow::Result<()> {
     setup_logging();
     let (_responder, addr, _responder_done) = start_responder().await?;
-    let (_initiator, _initiator_done, sender, tracking) = start_initiator_with_configuration(
+    let (_initiator, _initiator_done, sender, _, tracking) = start_initiator_with_configuration(
         Configuration::initiator().with_addr(addr).with_disjoint_chain().with_empty_mempool(),
     )
     .await?;
@@ -359,7 +363,13 @@ async fn start_responder_with_configuration(
 /// ChainSync events are sent to a stage that stores them in the in-memory store without further processing.
 async fn start_initiator_at(
     addr: impl Into<Option<SocketAddr>>,
-) -> anyhow::Result<(TokioRunning, Arc<Notify>, amaru_pure_stage::Sender<ManagerMessage>, Arc<InMemoryPeerTracking>)> {
+) -> anyhow::Result<(
+    TokioRunning,
+    Arc<Notify>,
+    amaru_pure_stage::Sender<ManagerMessage>,
+    amaru_pure_stage::Sender<DialerMsg>,
+    Arc<InMemoryPeerTracking>,
+)> {
     let addr = addr.into().unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], 3000)));
     start_initiator_with_configuration(Configuration::initiator().with_addr(addr)).await
 }
@@ -368,7 +378,13 @@ async fn start_initiator_at(
 /// ChainSync events are sent to a stage that stores them in the in-memory store without further processing.
 async fn start_initiator_with_configuration(
     configuration: Configuration,
-) -> anyhow::Result<(TokioRunning, Arc<Notify>, amaru_pure_stage::Sender<ManagerMessage>, Arc<InMemoryPeerTracking>)> {
+) -> anyhow::Result<(
+    TokioRunning,
+    Arc<Notify>,
+    amaru_pure_stage::Sender<ManagerMessage>,
+    amaru_pure_stage::Sender<DialerMsg>,
+    Arc<InMemoryPeerTracking>,
+)> {
     tracing::info!("Creating the initiator");
     let addr = configuration.addr;
     let peer = Peer::try_from(addr).expect("test listen address is a peer");
@@ -397,8 +413,13 @@ async fn start_initiator_with_configuration(
         .with_max_n2n_version(configuration.max_n2n_version)
         .with_peer_sharing(configuration.peer_sharing);
     let initiator_manager = create_manager(manager_config, chainsync_stage.without_state());
+    let manager_ref = initiator_stage.sender();
     let initiator_stage = initiator_network.wire_up(initiator_stage, initiator_manager);
-    let initiator_sender = initiator_network.input(initiator_stage);
+    let dialer_stage = initiator_network.stage("dialer", dialer::stage);
+    let dialer_stage =
+        initiator_network.wire_up(dialer_stage, dialer::Dialer::new(manager_config.connection_timeout, manager_ref));
+    let manager_sender = initiator_network.input(initiator_stage);
+    let dialer_sender = initiator_network.input(dialer_stage);
 
     let initiator_connections = TokioConnections::new(CONNECTION_BUFFER_SIZE);
     let tracking =
@@ -406,9 +427,9 @@ async fn start_initiator_with_configuration(
 
     tracing::info!("Start the initiator");
     let running_initiator = initiator_network.run(Handle::current());
-    initiator_sender.send(ManagerMessage::AddPeer(peer)).await.unwrap();
+    dialer_sender.send(DialerMsg::Dial(peer)).await.unwrap();
 
-    Ok((running_initiator, notify, initiator_sender, tracking))
+    Ok((running_initiator, notify, manager_sender, dialer_sender, tracking))
 }
 
 /// Create and start a responder node that uses the manager's supervised accept stage.
