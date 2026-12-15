@@ -16,10 +16,11 @@
 //!
 //! What each candidate resolves to, and in what order, is defined on
 //! [`Resolver`](amaru_ouroboros::Resolver). This client loads the system DNS
-//! configuration. A host name yields the first viable A/AAAA from
-//! `tokio::net::lookup_host`. SRV lookup uses the hickory client and returns
-//! every usable target. Duplicate addresses are dropped. The peer-selection
-//! effect keeps the first alternative; probe uses the whole list.
+//! configuration. A host name yields the first viable A/AAAA from a blocking
+//! `getaddrinfo`, behind the resolver's semaphores. SRV lookup uses the hickory
+//! client and returns every usable target. Duplicate addresses are dropped.
+//! The peer-selection effect keeps the first alternative; probe uses the whole
+//! list.
 //!
 //! A missing or unreadable config fails construction. Lookup failures stay
 //! per-candidate: the list is empty and the reason is returned. The caller
@@ -29,17 +30,21 @@
 use std::{
     collections::BTreeSet,
     fmt,
-    net::{IpAddr, SocketAddr},
+    net::{IpAddr, SocketAddr, ToSocketAddrs},
+    sync::Arc,
 };
 
 use amaru_kernel::{DnsName, Peer, PeerCandidate};
 use amaru_observability::warn;
-use amaru_ouroboros::{LookupResult, NON_SRV_PRIORITY, Resolver};
+use amaru_ouroboros::{HOST_LOOKUP_TTL, LookupResult, NON_SRV_PRIORITY, Resolver, ResolverAdmit};
 use amaru_pure_stage::BoxFuture;
 use hickory_resolver::{
     TokioResolver,
     proto::rr::{RData, Record},
 };
+
+#[path = "host_gate.rs"]
+mod host_gate;
 
 /// System DNS configuration could not be loaded (`/etc/resolv.conf` or the Windows registry).
 #[derive(Debug)]
@@ -57,10 +62,13 @@ impl std::error::Error for ResolverInitError {}
 
 /// DNS client used by the node and by `amaru peer probe`.
 ///
-/// Host lookup still goes through the operating system's resolver. SRV lookup
+/// Host lookup goes through `getaddrinfo` on a blocking thread. Eight slots
+/// are shared, and two more are kept for static and local-root names. One
+/// lookup runs per name, and its answer is reused for 60 seconds. SRV lookup
 /// uses the hickory client built from the same system configuration.
 pub struct SystemResolver {
     dns: TokioResolver,
+    hosts: host_gate::HostGate<host_gate::StdClock>,
 }
 
 impl SystemResolver {
@@ -72,17 +80,31 @@ impl SystemResolver {
         let builder =
             TokioResolver::builder_tokio().map_err(|error| ResolverInitError { message: error.to_string() })?;
         let dns = builder.build().map_err(|error| ResolverInitError { message: error.to_string() })?;
-        Ok(Self { dns })
+        let hosts = host_gate::HostGate::new(
+            host_gate::StdClock,
+            host_gate::LOOKUP_DEADLINE,
+            HOST_LOOKUP_TTL,
+            host_gate::GENERAL_SLOTS,
+            host_gate::RESERVED_SLOTS,
+            Arc::new(blocking_lookup),
+        );
+        Ok(Self { dns, hosts })
     }
 }
 
 impl Resolver for SystemResolver {
     fn resolve(&self, candidate: PeerCandidate) -> BoxFuture<'static, LookupResult> {
+        self.resolve_for(candidate, ResolverAdmit::General)
+    }
+
+    fn resolve_for(&self, candidate: PeerCandidate, admit: ResolverAdmit) -> BoxFuture<'static, LookupResult> {
         let dns = self.dns.clone();
-        Box::pin(async move { lookup(&dns, &candidate).await })
+        let hosts = self.hosts.clone();
+        Box::pin(async move { lookup(&dns, &hosts, &candidate, admit).await })
     }
 }
 
+#[derive(Clone)]
 enum HostLookup {
     Found(Peer),
     Failed {
@@ -96,15 +118,38 @@ enum HostLookup {
     Empty,
 }
 
-async fn lookup(dns: &TokioResolver, candidate: &PeerCandidate) -> LookupResult {
+async fn lookup<C: host_gate::MonoClock>(
+    dns: &TokioResolver,
+    hosts: &host_gate::HostGate<C>,
+    candidate: &PeerCandidate,
+    admit: ResolverAdmit,
+) -> LookupResult {
     match candidate {
         PeerCandidate::Socket(peer) => LookupResult::addresses(vec![(NON_SRV_PRIORITY, *peer)]),
-        PeerCandidate::Host { host, port } => match resolve_host(host.as_str(), *port).await {
-            HostLookup::Found(peer) => LookupResult::addresses(vec![(NON_SRV_PRIORITY, peer)]),
-            HostLookup::Failed { candidate, reason } => LookupResult::failed(candidate, reason),
-            HostLookup::Empty => LookupResult::addresses(Vec::new()),
-        },
+        PeerCandidate::Host { host, port } => host_result(hosts.resolve(host.as_str(), *port, admit).await),
         PeerCandidate::Srv { name } => resolve_srv(dns, name).await,
+    }
+}
+
+fn host_result(lookup: HostLookup) -> LookupResult {
+    match lookup {
+        HostLookup::Found(peer) => LookupResult::addresses(vec![(NON_SRV_PRIORITY, peer)]).with_ttl(HOST_LOOKUP_TTL),
+        HostLookup::Failed { candidate, reason } if reason == host_gate::TIMEOUT_REASON => {
+            LookupResult::failed(candidate, reason)
+        }
+        HostLookup::Failed { candidate, reason } => LookupResult::failed(candidate, reason).with_ttl(HOST_LOOKUP_TTL),
+        HostLookup::Empty => LookupResult::addresses(Vec::new()).with_ttl(HOST_LOOKUP_TTL),
+    }
+}
+
+fn blocking_lookup(host: &str, port: u16) -> HostLookup {
+    let candidate = format!("{host}:{port}");
+    match (host, port).to_socket_addrs() {
+        Ok(addrs) => match first_viable_peer(addrs) {
+            Some(peer) => HostLookup::Found(peer),
+            None => HostLookup::Failed { candidate, reason: "no viable address".to_string() },
+        },
+        Err(error) => HostLookup::Failed { candidate, reason: error.to_string() },
     }
 }
 
