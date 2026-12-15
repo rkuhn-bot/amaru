@@ -164,7 +164,6 @@ impl PeerSelection {
     pub(super) async fn retire_replaced_static(&mut self, peer: Peer, eff: &Effects<PeerSelectionMsg>) {
         self.dial_holdoff.remove(&PeerCandidate::from(peer));
         self.carried_dial.remove(&peer);
-        self.demoted_until.remove(&peer);
         self.unbind_peer(&peer);
         let inbound = self.inbound_peers.remove(&peer);
         let outbound = self.outbound_peers.remove(&peer);
@@ -190,6 +189,15 @@ impl PeerSelection {
             )
             .await;
             self.outbound_peers.insert(peer, OutboundIntent::Connected(bearer));
+        }
+        // A duplex inbound with wanted None is otherwise eligible for promotion, which
+        // would undo this close. The hold lasts until the bearer is dropped.
+        let kept = self.inbound_peers.contains_key(&peer)
+            || matches!(self.outbound_peers.get(&peer), Some(OutboundIntent::Connected(_)));
+        if kept {
+            self.demoted_until.insert(peer, now + super::RETIRED_SOCKET_HOLD);
+        } else {
+            self.demoted_until.remove(&peer);
         }
     }
 

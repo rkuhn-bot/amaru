@@ -613,6 +613,51 @@ fn a_moved_static_name_lowers_the_old_socket_before_disconnect() {
 }
 
 #[test]
+fn a_retired_duplex_inbound_is_not_promoted_again() {
+    let name = relay();
+    let old = TestPrep::peer("9.9.9.9:9");
+    let moved = TestPrep::peer("8.8.8.8:8");
+    let conn_id = ConnectionId::initial();
+    let mut prep = test_prep(&[]);
+    prep.extra_static.insert(name.clone());
+    prep.state.target_upstream_peers = 1;
+    far_deadlines(&mut prep.state);
+    prep.state.bound.insert(name.clone(), old);
+    let mut bearer = adopt(
+        &view_conn(old, conn_id, ConnectionDirection::Inbound, MiniProtocolUse::Diffusion),
+        MiniProtocolUse::Diffusion,
+    );
+    bearer.local_use_sent_at = Some(sim_t0());
+    prep.state.inbound_peers.insert(old, bearer);
+    prep.resolutions.insert(name.clone(), vec![(NON_SRV_PRIORITY, moved)]);
+
+    let (running, _guards, _logs) = crate::stages::peer_selection::test_setup::setup_preload(
+        &prep,
+        [PeerSelectionMsg::Resolved(ResolvePeerCandidateResult {
+            candidate: name.clone(),
+            origin: crate::performance::PeerSource::Static,
+            peer: Some(moved),
+        })],
+    );
+
+    let sends = manager_sends(&running);
+    assert!(sends.iter().any(|msg| matches!(
+        msg,
+        ManagerMessage::SetLocalUse { peer, local_use, .. }
+            if *peer == old && *local_use == MiniProtocolUse::None
+    )));
+    assert!(!sends.iter().any(|msg| matches!(
+        msg,
+        ManagerMessage::SetLocalUse { peer, local_use, .. }
+            if *peer == old && *local_use == MiniProtocolUse::Diffusion
+    )));
+    let state = ps_state(&running);
+    let bearer = state.inbound_peers.get(&old).expect("inbound kept");
+    assert_eq!(bearer.wanted, MiniProtocolUse::None);
+    assert!(state.demoted_until.contains_key(&old));
+}
+
+#[test]
 fn a_banned_static_peer_is_not_dialed() {
     let peer = TestPrep::peer("10.0.0.1:1");
     let mut prep = test_prep(&["10.0.0.1:1"]);
