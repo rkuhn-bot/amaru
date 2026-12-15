@@ -12,7 +12,16 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use std::{collections::BTreeMap, net::SocketAddr, num::NonZeroUsize, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeMap,
+    net::SocketAddr,
+    num::NonZeroUsize,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use amaru_kernel::{NonEmptyBytes, Peer};
 use amaru_observability::{Instrument, debug, debug_span, info};
@@ -40,7 +49,7 @@ pub struct Connection {
     /// when outbound sockets bind to it, and an ephemeral source port otherwise.
     local_addr: SocketAddr,
     reader: Arc<AsyncMutex<(OwnedReadHalf, BytesMut)>>,
-    writer: Arc<AsyncMutex<OwnedWriteHalf>>,
+    writer: Arc<AsyncMutex<Option<OwnedWriteHalf>>>,
     /// Cumulative application bytes written via [`ConnectionProvider::send`].
     /// Mutated only while holding the connections map lock.
     bytes_sent: u64,
@@ -51,6 +60,8 @@ pub struct Connection {
     /// underlying connection, including the split halves. Both close and reset set it so the
     /// last close of the socket aborts instead of sending a FIN.
     linger: Mutex<Option<socket2::Socket>>,
+    /// Set once `SO_LINGER` 0 has been applied. A second abort is then a no-op.
+    aborted: AtomicBool,
     /// Tripped by close and reset. In-flight send and recv select on it and drop their socket lock.
     cancel: CancellationToken,
 }
@@ -70,19 +81,32 @@ impl Connection {
             peer_addr,
             local_addr,
             reader: Arc::new(AsyncMutex::new((reader, BytesMut::with_capacity(read_buf_size)))),
-            writer: Arc::new(AsyncMutex::new(writer)),
+            writer: Arc::new(AsyncMutex::new(Some(writer))),
             bytes_sent: 0,
             bytes_recv: 0,
             linger: Mutex::new(linger),
+            aborted: AtomicBool::new(false),
             cancel: CancellationToken::new(),
         })
     }
 
     /// Discard unsent bytes. The last close of this socket then aborts the connection.
+    ///
+    /// A second call is success: the option is already set. A socket that could not be
+    /// duplicated has nothing to set it on, so that call fails and the id stays put.
     fn abort(&self) -> std::io::Result<()> {
-        if let Some(sock) = self.linger.lock().take() {
-            sock.set_linger(Some(Duration::ZERO))?;
+        let Some(sock) = self.linger.lock().take() else {
+            return if self.aborted.load(Ordering::Acquire) {
+                Ok(())
+            } else {
+                Err(std::io::Error::other("could not duplicate the socket to abort"))
+            };
+        };
+        if let Err(err) = sock.set_linger(Some(Duration::ZERO)) {
+            *self.linger.lock() = Some(sock);
+            return Err(err);
         }
+        self.aborted.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -160,6 +184,9 @@ struct Inner {
     bind_outbound_to_listen_port: bool,
     /// Local address of the most recent successful listen, including a kernel-assigned port.
     outbound_bind: Mutex<Option<SocketAddr>>,
+    /// Test hook. `close` waits after linger is set and before the id is removed.
+    #[cfg(test)]
+    close_park: Mutex<Option<ClosePark>>,
 }
 
 impl Drop for Inner {
@@ -184,6 +211,8 @@ impl TokioConnections {
             first_listener: watch::channel(None).0,
             bind_outbound_to_listen_port,
             outbound_bind: Mutex::new(None),
+            #[cfg(test)]
+            close_park: Mutex::new(None),
         });
         Self { inner }
     }
@@ -376,7 +405,10 @@ impl ConnectionProvider for TokioConnections {
                     _ = cancel.cancelled() => Err(connection_closed()),
                     result = tokio::time::timeout(Duration::from_secs(100), async {
                         let mut guard = writer.lock().await;
-                        guard.write_all(&data).await?;
+                        let Some(half) = guard.as_mut() else {
+                            return Err(connection_closed());
+                        };
+                        half.write_all(&data).await?;
                         Ok::<(), std::io::Error>(())
                     }) => result?,
                 }?;
@@ -457,10 +489,10 @@ impl ConnectionProvider for TokioConnections {
                 };
                 #[cfg(test)]
                 {
-                    // Only the close this test named waits. Another test's close must not
-                    // take the slot, or this id is removed before the test observes it.
+                    // The slot belongs to this provider. Another test's connections start
+                    // at the same id, so a process-wide park let that close take the wait.
                     let park = {
-                        let mut slot = CLOSE_PARK.lock();
+                        let mut slot = resource.close_park.lock();
                         if slot.as_ref().is_some_and(|park| park.conn == conn) { slot.take() } else { None }
                     };
                     if let Some(park) = park {
@@ -469,12 +501,11 @@ impl ConnectionProvider for TokioConnections {
                     }
                 }
                 cancel.cancel();
-                // Send or recv drops its guard when it observes the cancel. Do not shut the
-                // write half down: that queues a FIN after `reset` has asked for an abort.
-                {
-                    let _writer = writer.lock().await;
-                    let _reader = reader.lock().await;
-                }
+                // Send or recv drops its guard when it observes the cancel. Dropping the write
+                // half would shut the socket down and queue a FIN; `SO_LINGER` 0 does not stop
+                // that shutdown. Forget the half so only the last close of the fd runs, and
+                // that close aborts.
+                release_socket(&writer, &reader).await;
                 resource.connections.lock().remove(&conn);
                 aborted
             }
@@ -495,10 +526,7 @@ impl ConnectionProvider for TokioConnections {
                     (connection, aborted)
                 };
                 connection.cancel.cancel();
-                {
-                    let _writer = connection.writer.lock().await;
-                    let _reader = connection.reader.lock().await;
-                }
+                release_socket(&connection.writer, &connection.reader).await;
                 drop(connection);
                 aborted
             }
@@ -576,9 +604,19 @@ struct ClosePark {
     release: tokio::sync::oneshot::Receiver<()>,
 }
 
-/// When set, `close` waits after it has looked the id up and before it cancels.
-#[cfg(test)]
-static CLOSE_PARK: Mutex<Option<ClosePark>> = Mutex::new(None);
+/// Drop both halves without `shutdown(Write)`.
+///
+/// `OwnedWriteHalf`'s destructor sends a FIN, and that path ignores `SO_LINGER`.
+/// Forgetting the half leaves the abort to the last close of the socket.
+async fn release_socket(writer: &AsyncMutex<Option<OwnedWriteHalf>>, reader: &AsyncMutex<(OwnedReadHalf, BytesMut)>) {
+    {
+        let mut guard = writer.lock().await;
+        if let Some(half) = guard.take() {
+            half.forget();
+        }
+    }
+    let _reader = reader.lock().await;
+}
 
 fn connection_closed() -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::BrokenPipe, "connection closed")
@@ -725,13 +763,12 @@ mod tests {
     #[cfg(not(windows))]
     #[tokio::test]
     async fn reset_reaches_a_connection_close_is_shutting_down() -> anyhow::Result<()> {
-        struct ClearPark;
+        struct ClearPark(Arc<Inner>);
         impl Drop for ClearPark {
             fn drop(&mut self) {
-                *CLOSE_PARK.lock() = None;
+                *self.0.close_park.lock() = None;
             }
         }
-        let _clear = ClearPark;
 
         let listener = listener_with_small_recv_window()?;
         let addr = listener.local_addr()?;
@@ -743,6 +780,7 @@ mod tests {
         });
 
         let connections = TokioConnections::new(1024);
+        let _clear = ClearPark(Arc::clone(&connections.inner));
         let id = connections.connect(Peer::try_from(addr)?, Duration::from_secs(1)).await?;
         let mut peer = timeout(Duration::from_secs(1), peer_rx).await?.map_err(|_| anyhow::anyhow!("peer vanished"))?;
         let sending = connections.clone();
@@ -754,7 +792,8 @@ mod tests {
 
         let entered = Arc::new(tokio::sync::Notify::new());
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        *CLOSE_PARK.lock() = Some(ClosePark { conn: id, entered: Arc::clone(&entered), release: release_rx });
+        *connections.inner.close_park.lock() =
+            Some(ClosePark { conn: id, entered: Arc::clone(&entered), release: release_rx });
         let arrived = entered.notified();
         let closing = connections.clone();
         let close = tokio::spawn(async move { closing.close(id).await });
@@ -792,6 +831,41 @@ mod tests {
 
         server.abort();
         Ok(())
+    }
+
+    /// An open window must still end in RST. A FIN is `Ok(0)` on the peer's read.
+    async fn idle_peer_sees_reset(close: bool) -> anyhow::Result<()> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let addr = listener.local_addr()?;
+        let (peer_tx, peer_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await?;
+            peer_tx.send(()).map_err(|_| std::io::Error::other("test dropped the peer"))?;
+            let mut buf = [0u8; 32];
+            stream.read(&mut buf).await
+        });
+        let connections = TokioConnections::new(1024);
+        let id = connections.connect(Peer::try_from(addr)?, Duration::from_secs(1)).await?;
+        timeout(Duration::from_secs(1), peer_rx).await??;
+        let done = if close { connections.close(id) } else { connections.reset(id) };
+        timeout(Duration::from_secs(1), done).await??;
+        let read = timeout(Duration::from_secs(1), server).await?.map_err(|err| anyhow::anyhow!("{err}"))?;
+        match read {
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => Ok(()),
+            Ok(0) => anyhow::bail!("peer saw a graceful end"),
+            Ok(n) => anyhow::bail!("peer read {n} bytes"),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    #[tokio::test]
+    async fn reset_aborts_an_idle_connection() -> anyhow::Result<()> {
+        idle_peer_sees_reset(false).await
+    }
+
+    #[tokio::test]
+    async fn close_aborts_an_idle_connection() -> anyhow::Result<()> {
+        idle_peer_sees_reset(true).await
     }
 
     #[tokio::test]
@@ -845,16 +919,25 @@ mod tests {
         let addr = connections.listen(listen_addr).await?;
 
         // Start a client that connects to the listener and
-        // sends "hello", expecting "world" in response.
+        // sends "hello", expecting "world" in response. Close aborts, so the
+        // client reads those bytes before the reset arrives.
+        let (got_tx, got_rx) = tokio::sync::oneshot::channel();
         let client: JoinHandle<std::io::Result<()>> = tokio::spawn(async move {
             let mut stream = TcpStream::connect(addr).await?;
             stream.write_all(b"hello").await?;
 
-            let mut buf = String::new();
-            stream.read_to_string(&mut buf).await?;
-            assert_eq!(&buf, "world");
+            let mut buf = [0u8; 5];
+            stream.read_exact(&mut buf).await?;
+            assert_eq!(&buf, b"world");
+            got_tx.send(()).map_err(|_| std::io::Error::other("test dropped the handshake"))?;
 
-            Ok(())
+            let mut extra = [0u8; 1];
+            match stream.read(&mut extra).await {
+                Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => Ok(()),
+                Ok(0) => Err(std::io::Error::other("peer saw a graceful end")),
+                Ok(_) => Err(std::io::Error::other("peer read past the reply")),
+                Err(err) => Err(err),
+            }
         });
 
         // Receive "hello" from the client and respond with "world".
@@ -863,6 +946,7 @@ mod tests {
         assert_eq!(result.as_ref(), b"hello");
 
         connections.send(connection_id, non_empty(b"world")).await?;
+        timeout(Duration::from_secs(1), got_rx).await?.map_err(|_| anyhow::anyhow!("client did not read the reply"))?;
         connections.close(connection_id).await?;
 
         client.await.expect("client task panicked")?;
