@@ -97,12 +97,14 @@ impl<C> Clone for HostGate<C> {
 }
 
 struct Held {
-    _permit: OwnedSemaphorePermit,
+    /// Dropped before waiters are woken, so a waiter observes the free slot.
+    permit: Option<OwnedSemaphorePermit>,
     released: Arc<Notify>,
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
+        drop(self.permit.take());
         self.released.notify_waiters();
     }
 }
@@ -194,7 +196,10 @@ impl<C: MonoClock> HostGate<C> {
         tokio::select! {
             joined = &mut handle => match joined {
                 Ok(lookup) => lookup,
-                Err(_) => timed_out(&key),
+                Err(_) => {
+                    self.give_up(&key, &flight);
+                    timed_out(&key)
+                }
             },
             _ = tokio::time::sleep(remaining) => timed_out(&key),
         }
@@ -248,7 +253,7 @@ impl<C: MonoClock> HostGate<C> {
             .try_acquire_owned()
             .ok()
             .or_else(|| reserved.then(|| self.inner.reserved.clone().try_acquire_owned().ok()).flatten());
-        permit.map(|permit| Held { _permit: permit, released: Arc::clone(&self.inner.released) })
+        permit.map(|permit| Held { permit: Some(permit), released: Arc::clone(&self.inner.released) })
     }
 
     fn give_up(&self, key: &str, flight: &Flight) {
