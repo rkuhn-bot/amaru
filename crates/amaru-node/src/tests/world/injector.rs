@@ -263,10 +263,16 @@ pub fn build_injector_peer(
     );
     let manager_ref = manager.without_state();
     let dialer_stage = stage_graph.stage("dialer", dialer::stage);
-    let dialer_stage =
-        stage_graph.wire_up(dialer_stage, dialer::Dialer::new(dialer::DEFAULT_CONNECTION_TIMEOUT, manager_ref.clone()));
+    let dialer_stage = stage_graph.wire_up(
+        dialer_stage,
+        dialer::Dialer::new(
+            dialer::DEFAULT_CONNECTION_TIMEOUT,
+            manager_ref.clone(),
+            amaru_pure_stage::StageRef::blackhole(),
+        ),
+    );
     stage_graph
-        .preload(&dialer_stage, [DialerMsg::Dial(Peer::try_from(injector)?)])
+        .preload(&dialer_stage, [DialerMsg::Dial { id: dialer::DialId::new(1), peer: Peer::try_from(injector)? }])
         .map_err(|_| anyhow::anyhow!("failed to preload injector peer dial"))?;
     Ok(stage_graph.run(tokio_handle))
 }
