@@ -232,17 +232,6 @@ enum OutboundIntent {
     Connected(DesiredBearer),
 }
 
-/// A dial the dialer still has after [`OutboundIntent::Dialing`] was dropped.
-///
-/// `inbound` is the bearer that made the dial redundant. That bearer's close
-/// is a different connection from the outbound connect still in the dialer.
-#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
-struct CarriedDial {
-    since: Instant,
-    candidate: PeerCandidate,
-    inbound: ConnectionId,
-}
-
 /// One `Disconnect` for a connection that is still in the view.
 ///
 /// `sent_round` is [`PeerSelection::disconnect_round`] of the round that sent it. A later
@@ -278,10 +267,6 @@ pub struct PeerSelection {
     cooldowns: Cooldowns,
     inbound_peers: BTreeMap<Peer, DesiredBearer>,
     outbound_peers: BTreeMap<Peer, OutboundIntent>,
-    /// Candidate of a dial the dialer still has after `Dialing` was dropped because an inbound
-    /// already covers the peer. Adopt uses it if that handshake appears.
-    #[serde(default)]
-    carried_dial: BTreeMap<Peer, CarriedDial>,
     /// Host/SRV candidates with an in-flight [`ResolvePeerCandidate`] (not yet dialled).
     pending_resolve: BTreeSet<PeerCandidate>,
     /// Host/SRV candidates bound to the socket of a live dial.
@@ -327,7 +312,6 @@ impl PartialEq for PeerSelection {
             && self.cooldowns == other.cooldowns
             && self.inbound_peers == other.inbound_peers
             && self.outbound_peers == other.outbound_peers
-            && self.carried_dial == other.carried_dial
             && self.pending_resolve == other.pending_resolve
             && self.bound == other.bound
             && self.dial_holdoff == other.dial_holdoff
@@ -402,7 +386,6 @@ impl PeerSelection {
             cooldowns: Cooldowns::default(),
             inbound_peers: BTreeMap::new(),
             outbound_peers: BTreeMap::new(),
-            carried_dial: BTreeMap::new(),
             pending_resolve: BTreeSet::new(),
             bound: BTreeMap::new(),
             dial_holdoff: BTreeMap::new(),
@@ -458,7 +441,6 @@ impl PeerSelection {
     async fn ban_peer(&mut self, peer: Peer, eff: &Effects<PeerSelectionMsg>) {
         let is_static = eff.external(Performance::is_static_peer(PeerCandidate::from(peer))).await;
         let now = eff.clock().await;
-        self.carried_dial.remove(&peer);
 
         if let Some(bearer) = self.inbound_peers.get(&peer) {
             warn!(
@@ -507,15 +489,13 @@ impl PeerSelection {
         budget: &mut SendBudget,
     ) -> bool {
         // The dialer stores only the peer. Selection keeps the candidate an open connect
-        // was made for; a later dial of that peer records the same candidate.
-        let recorded =
-            self.carried_dial.get(&peer).map(|carried| carried.candidate.clone()).unwrap_or_else(|| candidate.clone());
+        // was made for.
+        let recorded = candidate.clone();
         let dialer = self.dialer.clone();
         let id = self.mint_dial_id();
         if !budget.send_dial(eff, &dialer, id, peer).await {
             return false;
         }
-        self.carried_dial.remove(&peer);
         eff.external(Performance::note_dial(origin, candidate.clone(), PeerCandidate::from(peer), now)).await;
         if self.resolves_by_name(&candidate, eff).await {
             self.bound.insert(candidate.clone(), peer);
@@ -617,24 +597,21 @@ impl PeerSelection {
         }
     }
 
-    /// First sight of a close at or after `since`. A close already applied does not count again
-    /// unless it is strictly newer.
+    /// Close of the socket this dial was given, when that close has not been applied.
     ///
-    /// The connection id and the uninteresting flag come from the close itself. The mark is
-    /// dropped when the bearer goes, so a later view no longer carries it.
-    fn close_to_apply(
-        &self,
-        view: Option<&PeerView>,
-        peer: Peer,
-        since: Instant,
-    ) -> Option<(Instant, ConnectionId, bool)> {
-        let DialOutcome::Closed { at, conn_id, uninteresting, .. } =
+    /// A dial with no socket yet has nothing to match. An older close of some other bearer
+    /// does not end it.
+    fn close_of_dial(&self, view: Option<&PeerView>, peer: Peer, conn_id: ConnectionId) -> Option<(Instant, bool)> {
+        let DialOutcome::Closed { at, conn_id: closed, uninteresting, .. } =
             view?.closes.get(&PeerCandidate::from(peer)).copied()?;
+        if closed != conn_id {
+            return None;
+        }
         let at = observed_instant(at);
         if self.applied_close.get(&peer).is_some_and(|applied| at <= *applied) {
             return None;
         }
-        (at >= since).then_some((at, conn_id, uninteresting))
+        Some((at, uninteresting))
     }
 
     /// The latest close of `peer` is this bearer, and it had reported no intersection.
@@ -996,15 +973,17 @@ impl PeerSelection {
 
     async fn expire_lost_dials(&mut self, view: Option<&PeerView>, now: Instant, eff: &Effects<PeerSelectionMsg>) {
         let lost_after = self.dial_lost_after();
-        let peers: Vec<(Peer, Instant, PeerCandidate)> = self
+        let peers: Vec<(Peer, Instant, PeerCandidate, Option<ConnectionId>)> = self
             .outbound_peers
             .iter()
             .filter_map(|(peer, intent)| match intent {
-                OutboundIntent::Dialing { since, candidate, .. } => Some((*peer, *since, candidate.clone())),
+                OutboundIntent::Dialing { since, candidate, conn, .. } => {
+                    Some((*peer, *since, candidate.clone(), *conn))
+                }
                 OutboundIntent::Connected(_) => None,
             })
             .collect();
-        for (peer, since, candidate) in peers {
+        for (peer, since, candidate, conn) in peers {
             let established = view.and_then(|view| {
                 view.connections
                     .iter()
@@ -1016,35 +995,10 @@ impl PeerSelection {
             if established.is_some() {
                 continue;
             }
-            // An inbound bearer for this peer means the dial is no longer needed. A failure
-            // timestamp must not hold the live connection off; only the dial is dropped.
-            let inbound = view.and_then(|view| {
-                view.connections
-                    .iter()
-                    .find(|conn| viewed_peer(&conn.peer) == peer && conn.direction == ConnectionDirection::Inbound)
-            });
-            // A duplex inbound already carries our initiators, so the dial is redundant.
-            // A one-way inbound from a configured peer does not: dropping the dial here would
-            // make the next round send `Dial` again while the dialer still has the first.
-            if let Some(inbound) = inbound {
-                let static_peer = self.is_static_peer(&peer, eff).await;
-                if !(static_peer && !inbound.full_duplex) {
-                    // The dialer still has this connect. Remember the candidate until adopt.
-                    // A close already in this view is left for the sweep: only the inbound
-                    // itself is kept, and any other bearer ends the dial once.
-                    self.carried_dial.insert(peer, CarriedDial { since, candidate, inbound: inbound.conn_id });
-                    self.outbound_peers.remove(&peer);
-                    self.unbind_peer(&peer);
-                    continue;
-                }
-            }
-            // A close at or after the dial is the bearer ending, not a failed connect.
-            // Apply each close once. An uninteresting bearer is held off, including the name
-            // it was dialled under. A configured peer waits two seconds after any close.
-            // Any other close clears hold-off so the round can refill.
-            // This dial was never adopted, so reconcile will not emit `disconnected` for it.
-            // A dial started after that application is cancelled only by a strictly newer close.
-            if let Some((at, conn_id, uninteresting)) = self.close_to_apply(view, peer, since) {
+            // The dialer named this socket. Only that socket's close ends the dial.
+            if let Some(conn_id) = conn
+                && let Some((at, uninteresting)) = self.close_of_dial(view, peer, conn_id)
+            {
                 self.applied_close.insert(peer, at);
                 if uninteresting {
                     self.hold_uninteresting_close(peer, now, eff).await;
@@ -1065,98 +1019,28 @@ impl PeerSelection {
                 );
                 continue;
             }
-            let failed = view.is_some_and(|view| {
-                view.connect_failures.get(&PeerCandidate::from(peer)).is_some_and(|at| observed_instant(*at) >= since)
-            });
-            let lost = now >= since + lost_after;
-            if failed || lost {
+            // No report arrived. The dialer may still be in the connect.
+            if now >= since + lost_after {
                 let names = self.related_candidates(peer, eff).await;
                 self.outbound_peers.remove(&peer);
                 self.unbind_peer(&peer);
                 self.hold_dial_many(peer, names, now, DIAL_HOLDOFF);
-            }
-        }
-        self.sweep_carried(view, now, eff).await;
-    }
-
-    /// Drop a remembered dial once that connect can no longer be adopted.
-    ///
-    /// A close is handled before a failure, as it is for a dial that is still
-    /// in [`OutboundIntent::Dialing`]. The inbound that parked the dial is a
-    /// different connection: its close is marked applied and the candidate
-    /// stays. Any other bearer's close ends the dial once, including while
-    /// that inbound is still up, so a refill is not torn down by the same
-    /// close. A failure or the lost-dial deadline then drops whatever remains.
-    async fn sweep_carried(&mut self, view: Option<&PeerView>, now: Instant, eff: &Effects<PeerSelectionMsg>) {
-        let lost_after = self.dial_lost_after();
-        let carried: Vec<(Peer, CarriedDial)> =
-            self.carried_dial.iter().map(|(peer, carried)| (*peer, carried.clone())).collect();
-        for (peer, carried) in carried {
-            let established = view.is_some_and(|view| {
-                view.connections
-                    .iter()
-                    .any(|conn| viewed_peer(&conn.peer) == peer && conn.direction == ConnectionDirection::Outbound)
-            });
-            if established {
+                eff.send(&self.dialer, DialerMsg::Cancel(peer)).await;
                 continue;
             }
-            if let Some((at, conn_id, uninteresting)) = self.close_to_apply(view, peer, carried.since) {
-                self.applied_close.insert(peer, at);
-                if conn_id != carried.inbound {
-                    if uninteresting {
-                        self.hold_uninteresting_close(peer, now, eff).await;
-                    } else if self.is_static_peer(&peer, eff).await {
-                        self.hold_static_close(peer, now, eff).await;
-                    } else {
-                        self.clear_dial_holdoff(peer, &carried.candidate, eff).await;
-                    }
-                    self.carried_dial.remove(&peer);
-                    self.unbind_peer(&peer);
-                    // The inbound that parked this dial may still be lowered.
-                    self.forget_demotion(peer);
-                    debug!(
-                        protocols::peer_selection::peer::DISCONNECTED,
-                        peer,
-                        candidate = carried.candidate,
-                        conn_id = conn_id.as_u64(),
-                        direction = ConnectionDirection::Outbound,
-                    );
-                    continue;
-                }
-            }
-            let failed = view.is_some_and(|view| {
-                view.connect_failures
-                    .get(&PeerCandidate::from(peer))
-                    .is_some_and(|at| observed_instant(*at) >= carried.since)
-            });
-            if failed || now >= carried.since + lost_after {
-                let mut names = self.related_candidates(peer, eff).await;
-                names.push(carried.candidate.clone());
-                self.carried_dial.remove(&peer);
-                self.hold_dial_many(peer, names, now, DIAL_HOLDOFF);
-                continue;
-            }
-            // Follow a replacement inbound only after the one that parked the dial is gone.
-            // Rewriting the id while that bearer is still up would treat its later close as
-            // a different connection.
-            let parking_inbound_live = view.is_some_and(|view| {
+            // A duplex inbound already carries our initiators, so the dial is redundant.
+            // Cancel it and keep the entry until the dialer reports the attempt finished.
+            // A one-way inbound does not: cancelling would make the next round dial again
+            // while this connect is still in the dialer.
+            let duplex = view.is_some_and(|view| {
                 view.connections.iter().any(|conn| {
                     viewed_peer(&conn.peer) == peer
                         && conn.direction == ConnectionDirection::Inbound
-                        && conn.conn_id == carried.inbound
+                        && conn.full_duplex
                 })
             });
-            let replacement = view.and_then(|view| {
-                view.connections
-                    .iter()
-                    .find(|conn| viewed_peer(&conn.peer) == peer && conn.direction == ConnectionDirection::Inbound)
-                    .map(|conn| conn.conn_id)
-            });
-            if !parking_inbound_live
-                && let Some(inbound) = replacement
-                && let Some(slot) = self.carried_dial.get_mut(&peer)
-            {
-                slot.inbound = inbound;
+            if duplex {
+                eff.send(&self.dialer, DialerMsg::Cancel(peer)).await;
             }
         }
     }
@@ -1467,13 +1351,8 @@ impl PeerSelection {
         let conn_id = conn.conn_id;
         let candidate = match self.outbound_peers.get(&peer) {
             Some(OutboundIntent::Dialing { candidate, .. }) => candidate.clone(),
-            _ => self
-                .carried_dial
-                .get(&peer)
-                .map(|carried| carried.candidate.clone())
-                .unwrap_or_else(|| conn.peer.clone()),
+            _ => conn.peer.clone(),
         };
-        self.carried_dial.remove(&peer);
         self.outbound_peers.insert(
             peer,
             OutboundIntent::Connected(DesiredBearer::adopt(conn, MiniProtocolUse::Diffusion, candidate.clone())),
@@ -1618,11 +1497,10 @@ impl PeerSelection {
 
     fn lost_dial_due(&self, now: Instant) -> bool {
         let lost_after = self.dial_lost_after();
-        let dialing = self.outbound_peers.values().any(|intent| match intent {
+        self.outbound_peers.values().any(|intent| match intent {
             OutboundIntent::Dialing { since, .. } => now >= *since + lost_after,
             OutboundIntent::Connected(_) => false,
-        });
-        dialing || self.carried_dial.values().any(|carried| now >= carried.since + lost_after)
+        })
     }
 
     fn local_use_due(&self, now: Instant) -> bool {
@@ -1673,9 +1551,6 @@ impl PeerSelection {
             if let OutboundIntent::Dialing { since, .. } = intent {
                 consider(*since + lost_after);
             }
-        }
-        for carried in self.carried_dial.values() {
-            consider(carried.since + lost_after);
         }
         for attempt in self.disconnect_sent.values() {
             if attempt.reset_sent {

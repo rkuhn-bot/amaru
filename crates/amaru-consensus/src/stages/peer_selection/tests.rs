@@ -287,7 +287,7 @@ fn a_static_one_way_inbound_keeps_the_outbound_dial() {
 }
 
 #[test]
-fn a_non_static_one_way_inbound_drops_the_outbound_dial() {
+fn a_one_way_inbound_leaves_the_outbound_dial() {
     let peer = TestPrep::peer("10.0.0.1:1");
     let conn_id = ConnectionId::initial();
     let mut prep = test_prep(&[]);
@@ -312,7 +312,8 @@ fn a_non_static_one_way_inbound_drops_the_outbound_dial() {
         BTreeMap::new(),
     ));
     let (running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Tick);
-    assert!(!ps_state(&running).outbound_peers.contains_key(&peer));
+    assert!(matches!(ps_state(&running).outbound_peers.get(&peer), Some(OutboundIntent::Dialing { .. })));
+    assert!(!dialer_sends(&running).iter().any(|msg| matches!(msg, DialerMsg::Cancel(_))));
 }
 
 #[test]
@@ -930,7 +931,7 @@ fn connect_and_close_between_ticks_resolves_on_the_next_round() {
         gone,
         OutboundIntent::Dialing {
             id: amaru_protocols::dialer::DialId::new(0),
-            conn: None,
+            conn: Some(conn_id),
             since: sim_t0(),
             candidate: PeerCandidate::from(gone),
         },
@@ -973,7 +974,7 @@ fn an_uninteresting_close_while_dialing_holds_a_static_peer() {
         gone,
         OutboundIntent::Dialing {
             id: amaru_protocols::dialer::DialId::new(0),
-            conn: None,
+            conn: Some(conn_id),
             since: sim_t0(),
             candidate: PeerCandidate::from(gone),
         },
@@ -1488,10 +1489,6 @@ fn relay() -> PeerCandidate {
     PeerCandidate::host("relay.example".parse().unwrap(), 3001)
 }
 
-fn carried_dial(candidate: PeerCandidate, inbound: ConnectionId) -> CarriedDial {
-    CarriedDial { since: sim_t0(), candidate, inbound }
-}
-
 fn close_at_start(peer: Peer, conn_id: ConnectionId) -> PeerView {
     let at = ObservedAt::new(Duration::from_secs(SIM_INITIAL_CLOCK_SECS), start_in_era().relative_time);
     let mut closes = BTreeMap::new();
@@ -1574,7 +1571,7 @@ fn adopting_a_name_dial_keeps_that_candidate() {
 }
 
 #[test]
-fn an_inbound_keeps_the_name_of_the_open_dial() {
+fn a_duplex_inbound_cancels_the_open_dial_and_keeps_its_name() {
     let peer = TestPrep::peer("9.9.9.9:9");
     let name = relay();
     let conn_id = ConnectionId::initial();
@@ -1601,101 +1598,94 @@ fn an_inbound_keeps_the_name_of_the_open_dial() {
 
     let (running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Tick);
     let state = ps_state(&running);
-    assert!(!state.outbound_peers.contains_key(&peer));
-    assert!(state.bound.is_empty(), "the inbound frees the name");
-    assert_eq!(state.carried_dial.get(&peer).map(|carried| carried.candidate.clone()), Some(name));
+    assert!(matches!(
+        state.outbound_peers.get(&peer),
+        Some(OutboundIntent::Dialing { candidate, .. }) if candidate == &name
+    ));
+    assert_eq!(state.bound.get(&name).copied(), Some(peer));
+    assert!(dialer_sends(&running).iter().any(|msg| matches!(msg, DialerMsg::Cancel(cancelled) if *cancelled == peer)));
+    assert!(!dialer_sends(&running).iter().any(|msg| matches!(msg, DialerMsg::Dial { .. })));
 }
 
 #[test]
-fn adopting_a_carried_dial_keeps_that_candidate() {
+fn an_open_dial_is_not_replaced_while_it_is_in_flight() {
     let peer = TestPrep::peer("9.9.9.9:9");
     let name = relay();
-    let conn_id = ConnectionId::initial();
-    let mut prep = test_prep(&[]);
+    let mut prep = test_prep(&["9.9.9.9:9"]);
     prep.state.target_upstream_peers = 0;
+    prep.state.outbound_peers.insert(
+        peer,
+        OutboundIntent::Dialing {
+            id: amaru_protocols::dialer::DialId::new(0),
+            conn: None,
+            since: sim_t0(),
+            candidate: name.clone(),
+        },
+    );
     far_deadlines(&mut prep.state);
-    prep.state.carried_dial.insert(peer, carried_dial(name.clone(), conn_id));
-    prep.scripted_view = Some(peer_view(
-        1,
-        vec![view_conn(peer, conn_id, ConnectionDirection::Outbound, MiniProtocolUse::None)],
-        BTreeMap::new(),
-    ));
 
     let (running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Tick);
     let state = ps_state(&running);
-    match state.outbound_peers.get(&peer) {
-        Some(OutboundIntent::Connected(bearer)) => assert_eq!(bearer.candidate, name),
-        other => panic!("expected the open dial's candidate on the bearer, got {other:?}"),
-    }
-    assert!(state.carried_dial.is_empty());
-}
-
-#[test]
-fn a_redial_keeps_the_candidate_of_the_open_connect() {
-    let peer = TestPrep::peer("9.9.9.9:9");
-    let name = relay();
-    let mut prep = test_prep(&["9.9.9.9:9"]);
-    prep.state.target_upstream_peers = 0;
-    prep.state.carried_dial.insert(peer, carried_dial(name.clone(), ConnectionId::initial()));
-
-    let (running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Initialize);
-    let state = ps_state(&running);
-    assert!(state.carried_dial.is_empty());
     assert!(matches!(
         state.outbound_peers.get(&peer),
         Some(OutboundIntent::Dialing { candidate, .. }) if candidate == &name
     ));
-    assert_eq!(dialer_sends(&running), vec![socket_dial(peer)]);
+    assert!(!dialer_sends(&running).iter().any(|msg| matches!(msg, DialerMsg::Dial { .. })));
 }
 
 #[test]
-fn an_inbound_close_keeps_the_name_of_the_open_connect() {
+fn a_close_of_another_socket_leaves_the_open_dial() {
     let peer = TestPrep::peer("9.9.9.9:9");
     let name = relay();
-    let inbound = ConnectionId::initial();
     let mut prep = test_prep(&["9.9.9.9:9"]);
     prep.state.target_upstream_peers = 0;
     far_deadlines(&mut prep.state);
-    prep.state.carried_dial.insert(peer, carried_dial(name.clone(), inbound));
-    prep.scripted_view = Some(close_at_start(peer, inbound));
+    prep.state.bound.insert(name.clone(), peer);
+    prep.state.outbound_peers.insert(
+        peer,
+        OutboundIntent::Dialing {
+            id: amaru_protocols::dialer::DialId::new(0),
+            conn: None,
+            since: sim_t0(),
+            candidate: name.clone(),
+        },
+    );
+    prep.scripted_view = Some(close_at_start(peer, ConnectionId::initial()));
 
-    let (mut running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Tick);
+    let (running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Tick);
     let state = ps_state(&running);
-    assert_eq!(state.applied_close.get(&peer).copied(), Some(sim_t0()));
     assert!(matches!(
         state.outbound_peers.get(&peer),
-        Some(OutboundIntent::Dialing { candidate, .. }) if candidate == &name
+        Some(OutboundIntent::Dialing { candidate, conn: None, .. }) if candidate == &name
     ));
-    assert_eq!(dialer_sends(&running), vec![socket_dial(peer)]);
-
-    drive_until(&mut running, sim_t0() + Duration::from_secs(1) + Duration::from_millis(1));
-    let state = ps_state(&running);
-    assert!(
-        matches!(
-            state.outbound_peers.get(&peer),
-            Some(OutboundIntent::Dialing { candidate, .. }) if candidate == &name
-        ),
-        "the same inbound close leaves the remembered candidate in flight: {:?}",
-        state.outbound_peers.get(&peer)
-    );
+    assert!(!dialer_sends(&running).iter().any(|msg| matches!(msg, DialerMsg::Dial { .. })));
+    assert!(state.applied_close.is_empty());
 }
 
 #[test]
-fn a_close_of_another_bearer_ends_the_carried_dial_once() {
+fn a_close_of_the_dialled_socket_ends_that_dial_once() {
     let peer = TestPrep::peer("9.9.9.9:9");
     let name = relay();
     let mut ids = ConnectionId::initial();
-    let inbound = ids.get_and_increment();
+    let _inbound = ids.get_and_increment();
     let closed = ids.get_and_increment();
     let mut prep = test_prep(&["9.9.9.9:9"]);
     prep.state.target_upstream_peers = 0;
     far_deadlines(&mut prep.state);
-    prep.state.carried_dial.insert(peer, carried_dial(name.clone(), inbound));
+    prep.state.bound.insert(name.clone(), peer);
+    prep.state.outbound_peers.insert(
+        peer,
+        OutboundIntent::Dialing {
+            id: amaru_protocols::dialer::DialId::new(0),
+            conn: Some(closed),
+            since: sim_t0(),
+            candidate: name.clone(),
+        },
+    );
     prep.scripted_view = Some(close_at_start(peer, closed));
 
     let (mut running, _guards, mut logs) = setup(&prep, PeerSelectionMsg::Tick);
     let state = ps_state(&running);
-    assert!(state.carried_dial.is_empty());
     assert!(state.outbound_peers.is_empty(), "the close holds the refill: {:?}", state.outbound_peers);
     assert_eq!(state.applied_close.get(&peer).copied(), Some(sim_t0()));
     assert_eq!(state.dial_holdoff.get(&PeerCandidate::from(peer)).copied(), Some(sim_t0() + DIAL_HOLDOFF));
@@ -1707,56 +1697,51 @@ fn a_close_of_another_bearer_ends_the_carried_dial_once() {
     drive_until(&mut running, sim_t0() + DIAL_HOLDOFF + Duration::from_millis(1));
     let state = ps_state(&running);
     assert!(
-        matches!(state.outbound_peers.get(&peer), Some(OutboundIntent::Dialing { .. })),
-        "the refill survives the close that ended the carried dial: {:?}",
+        matches!(state.outbound_peers.get(&peer), Some(OutboundIntent::Dialing { conn: None, .. })),
+        "the refill survives the close that ended the previous dial: {:?}",
         state.outbound_peers.get(&peer)
     );
 }
 
 #[test]
-fn a_failed_carried_dial_applies_the_inbound_close_before_the_refill() {
+fn a_failed_dial_holds_off_and_the_refill_survives_a_stale_close() {
     let peer = TestPrep::peer("9.9.9.9:9");
     let name = relay();
-    let inbound = ConnectionId::initial();
-    let at = ObservedAt::new(Duration::from_secs(SIM_INITIAL_CLOCK_SECS), start_in_era().relative_time);
-    let mut closes = BTreeMap::new();
-    closes.insert(
-        PeerCandidate::from(peer),
-        DialOutcome::Closed { at, reason: CloseReason::BearerEnded, conn_id: inbound, uninteresting: false },
-    );
-    let mut connect_failures = BTreeMap::new();
-    connect_failures.insert(PeerCandidate::from(peer), at);
     let mut prep = test_prep(&["9.9.9.9:9"]);
     prep.state.target_upstream_peers = 0;
     far_deadlines(&mut prep.state);
-    prep.state.carried_dial.insert(peer, carried_dial(name, inbound));
-    prep.scripted_view = Some(PeerView {
-        generation: 1,
-        connections: Vec::new(),
-        connect_failures,
-        closes,
-        uninteresting: Vec::new(),
-        idle_closes: Vec::new(),
-    });
+    prep.state.outbound_peers.insert(
+        peer,
+        OutboundIntent::Dialing {
+            id: amaru_protocols::dialer::DialId::new(7),
+            conn: None,
+            since: sim_t0(),
+            candidate: name,
+        },
+    );
+    prep.scripted_view = Some(close_at_start(peer, ConnectionId::initial()));
 
-    let (mut running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Tick);
+    let (mut running, _guards, _logs) = crate::stages::peer_selection::test_setup::setup_preload(
+        &prep,
+        [PeerSelectionMsg::DialReported(amaru_protocols::dialer::DialReport::Failed {
+            id: amaru_protocols::dialer::DialId::new(7),
+        })],
+    );
     let state = ps_state(&running);
-    assert!(state.carried_dial.is_empty());
     assert!(state.outbound_peers.is_empty(), "the failure holds the refill: {:?}", state.outbound_peers);
-    assert_eq!(state.applied_close.get(&peer).copied(), Some(sim_t0()));
     assert_eq!(state.dial_holdoff.get(&PeerCandidate::from(peer)).copied(), Some(sim_t0() + DIAL_HOLDOFF));
 
     drive_until(&mut running, sim_t0() + DIAL_HOLDOFF + Duration::from_millis(1));
     let state = ps_state(&running);
     assert!(
         matches!(state.outbound_peers.get(&peer), Some(OutboundIntent::Dialing { .. })),
-        "the refill survives the close that arrived with the failure: {:?}",
+        "the refill survives the close that was already in the view: {:?}",
         state.outbound_peers.get(&peer)
     );
 }
 
 #[test]
-fn an_outbound_close_while_the_inbound_is_up_ends_the_carried_dial() {
+fn a_close_of_the_dialled_socket_ends_the_dial_while_an_inbound_is_up() {
     let peer = TestPrep::peer("9.9.9.9:9");
     let name = relay();
     let mut ids = ConnectionId::initial();
@@ -1765,14 +1750,22 @@ fn an_outbound_close_while_the_inbound_is_up_ends_the_carried_dial() {
     let mut prep = test_prep(&["9.9.9.9:9"]);
     prep.state.target_upstream_peers = 0;
     far_deadlines(&mut prep.state);
-    prep.state.carried_dial.insert(peer, carried_dial(name, inbound));
+    prep.state.bound.insert(name.clone(), peer);
+    prep.state.outbound_peers.insert(
+        peer,
+        OutboundIntent::Dialing {
+            id: amaru_protocols::dialer::DialId::new(0),
+            conn: Some(outbound),
+            since: sim_t0(),
+            candidate: name,
+        },
+    );
     let mut view = close_at_start(peer, outbound);
     view.connections = vec![view_conn(peer, inbound, ConnectionDirection::Inbound, MiniProtocolUse::None)];
     prep.scripted_view = Some(view);
 
     let (running, _guards, mut logs) = setup(&prep, PeerSelectionMsg::Tick);
     let state = ps_state(&running);
-    assert!(state.carried_dial.is_empty());
     assert!(state.outbound_peers.is_empty(), "the outbound close holds the refill: {:?}", state.outbound_peers);
     assert_eq!(state.applied_close.get(&peer).copied(), Some(sim_t0()));
     assert_eq!(state.dial_holdoff.get(&PeerCandidate::from(peer)).copied(), Some(sim_t0() + DIAL_HOLDOFF));
@@ -1783,45 +1776,19 @@ fn an_outbound_close_while_the_inbound_is_up_ends_the_carried_dial() {
 }
 
 #[test]
-fn an_outbound_close_keeps_a_lowered_inbound_down() {
-    let peer = TestPrep::peer("9.9.9.9:9");
-    let mut ids = ConnectionId::initial();
-    let inbound_id = ids.get_and_increment();
-    let outbound_id = ids.get_and_increment();
-    let mut prep = test_prep(&[]);
-    prep.state.target_upstream_peers = 1;
-    far_deadlines(&mut prep.state);
-    let mut inbound = adopt(
-        &view_conn(peer, inbound_id, ConnectionDirection::Inbound, MiniProtocolUse::Diffusion),
-        MiniProtocolUse::None,
-    );
-    inbound.local_use_sent_at = Some(sim_t0());
-    prep.state.inbound_peers.insert(peer, inbound);
-    prep.state.carried_dial.insert(peer, carried_dial(relay(), inbound_id));
-    prep.state.demoted_until.insert(peer, sim_t0() + Duration::from_secs(24 * 60 * 60));
-    let mut view = close_at_start(peer, outbound_id);
-    view.connections = vec![view_conn(peer, inbound_id, ConnectionDirection::Inbound, MiniProtocolUse::Diffusion)];
-    prep.scripted_view = Some(view);
-
-    let (running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Tick);
-
-    let state = ps_state(&running);
-    assert!(state.carried_dial.is_empty());
-    assert_eq!(state.inbound_peers.get(&peer).expect("inbound kept").wanted, MiniProtocolUse::None);
-    assert!(state.demoted_until.contains_key(&peer));
-    assert!(!manager_sends(&running).iter().any(|msg| matches!(
-        msg,
-        ManagerMessage::SetLocalUse { peer: got, local_use, .. }
-            if *got == peer && *local_use == MiniProtocolUse::Diffusion
-    )));
-}
-
-#[test]
-fn a_carried_dial_is_due_when_its_lost_deadline_passes() {
+fn a_dial_is_due_when_its_lost_deadline_passes() {
     let peer = TestPrep::peer("9.9.9.9:9");
     let mut prep = test_prep(&[]);
     prep.state.connection_timeout = Duration::ZERO;
-    prep.state.carried_dial.insert(peer, carried_dial(relay(), ConnectionId::initial()));
+    prep.state.outbound_peers.insert(
+        peer,
+        OutboundIntent::Dialing {
+            id: amaru_protocols::dialer::DialId::new(0),
+            conn: None,
+            since: sim_t0(),
+            candidate: relay(),
+        },
+    );
     let lost_after = prep.state.dial_lost_after();
 
     assert!(!prep.state.lost_dial_due(sim_t0()));
@@ -2160,7 +2127,7 @@ fn a_repeated_close_leaves_the_refill_dial_in_flight() {
         peer,
         OutboundIntent::Dialing {
             id: amaru_protocols::dialer::DialId::new(0),
-            conn: None,
+            conn: Some(ConnectionId::initial()),
             since: sim_t0(),
             candidate: PeerCandidate::from(peer),
         },
