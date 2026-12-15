@@ -85,7 +85,9 @@ impl Model {
             TelemetryEvent::LocalUseApplied => self.update_local_use(record),
             TelemetryEvent::RemoteUse => self.update_remote_use(record),
             TelemetryEvent::PeerDisconnected => self.update_peer_disconnected(record),
-            TelemetryEvent::PeerResolved => self.update_peer_resolved(record),
+            // A resolve names an address. The row's candidate comes from the connection span,
+            // so two names that share a socket stay on their own connections.
+            TelemetryEvent::PeerResolved => {}
             TelemetryEvent::GovernanceActivityUpdate => {
                 self.governance.dormant_epochs =
                     Some(u64::from(ledger::governance_activity::UPDATE::consecutive_dormant_epochs(record)));
@@ -249,27 +251,9 @@ impl Model {
             return;
         };
         let address = protocols::peer_selection::peer::CONNECTED::peer(record).to_string();
-        if let Some(peer) = self.connection_mut(&conn_id, &address, record.at) {
+        let candidate = record.str(protocols::peer_selection::peer::CONNECTED::FIELD_CANDIDATE);
+        if let Some(peer) = self.connection_mut(&conn_id, &address, record.at, candidate) {
             peer.mark_connected(record);
-        }
-    }
-
-    fn update_peer_resolved(&mut self, record: &TelemetryRecord) {
-        let address = protocols::peer_selection::peer::RESOLVED::peer(record);
-        let candidate = protocols::peer_selection::peer::RESOLVED::candidate(record);
-        if candidate == address {
-            return;
-        }
-        let address = address.to_string();
-        let candidate = candidate.to_string();
-        self.resolved_candidates.insert(address.clone(), candidate.clone());
-        // A row that already names a bootstrap peer keeps that name. Two names can resolve to
-        // one socket, and overwriting the first would make the next connection look like a
-        // reconnect of the same peer.
-        for peer in self.peers.values_mut() {
-            if peer.address == address && peer.candidate.is_none() {
-                peer.candidate = Some(candidate.clone());
-            }
         }
     }
 
@@ -279,7 +263,7 @@ impl Model {
         };
         let address = protocols::manager::peer::LOCAL_USE_APPLIED::peer(record).to_string();
         let label = protocols::manager::peer::LOCAL_USE_APPLIED::local_use(record);
-        if let Some(peer) = self.connection_mut(&conn_id, &address, record.at) {
+        if let Some(peer) = self.connection_mut(&conn_id, &address, record.at, None) {
             peer.set_local_use(label, record.at);
         }
     }
@@ -290,7 +274,7 @@ impl Model {
         };
         let address = protocols::peer_selection::peer::REMOTE_USE::peer(record).to_string();
         let label = protocols::peer_selection::peer::REMOTE_USE::remote_use(record);
-        if let Some(peer) = self.connection_mut(&conn_id, &address, record.at) {
+        if let Some(peer) = self.connection_mut(&conn_id, &address, record.at, None) {
             peer.set_remote_use(label, record.at);
         }
     }
@@ -309,7 +293,7 @@ impl Model {
         };
         let address = protocols::keepalive::peer::ROUND_TRIP::peer(record).to_string();
         let round_trip_micros = protocols::keepalive::peer::ROUND_TRIP::round_trip_micros(record);
-        if let Some(peer) = self.connection_mut(&conn_id, &address, record.at) {
+        if let Some(peer) = self.connection_mut(&conn_id, &address, record.at, None) {
             peer.update_rtt(round_trip_micros, record.at);
         }
     }
@@ -387,12 +371,10 @@ impl Model {
         let matches: Vec<String> =
             self.peers.iter().filter(|(_, peer)| peer.address == address).map(|(id, _)| id.clone()).collect();
         if matches.is_empty() {
-            let candidate = self.resolved_candidates.get(address).cloned();
-            let peer = self.peers.entry(address.to_string()).or_insert_with(|| {
-                let mut peer = PeerState::new(address.to_string(), updated_at);
-                peer.candidate = candidate;
-                peer
-            });
+            let peer = self
+                .peers
+                .entry(address.to_string())
+                .or_insert_with(|| PeerState::new(address.to_string(), updated_at));
             update(peer);
             return;
         }
@@ -406,9 +388,17 @@ impl Model {
     /// The row for `conn_id`, created on the first span that names it.
     ///
     /// A connection that has already closed stays gone, including when a late span arrives after it.
-    /// An earlier row for the same socket and bootstrap name is closed too, so a reconnect does not
-    /// leave one row per attempt. A different candidate for that socket stays.
-    fn connection_mut(&mut self, conn_id: &str, address: &str, updated_at: Instant) -> Option<&mut PeerState> {
+    /// An earlier row for the same socket is closed only once both rows carry the same candidate, so
+    /// a reconnect does not leave one row per attempt. A span that arrives before that candidate
+    /// leaves the other connection in place. `candidate` is the one carried by this connection's
+    /// span; a span that has none leaves the row's candidate as it is.
+    fn connection_mut(
+        &mut self,
+        conn_id: &str,
+        address: &str,
+        updated_at: Instant,
+        candidate: Option<&str>,
+    ) -> Option<&mut PeerState> {
         if self.closed_connections.contains(conn_id) {
             return None;
         }
@@ -417,32 +407,37 @@ impl Model {
         {
             self.peers.entry(conn_id.to_string()).or_insert(placeholder);
         }
-        let candidate = self.resolved_candidates.get(address).cloned();
         {
-            let peer = self.peers.entry(conn_id.to_string()).or_insert_with(|| {
-                let mut peer = PeerState::new(address.to_string(), updated_at);
-                peer.candidate = candidate.clone();
-                peer
-            });
-            if peer.candidate.is_none() {
-                peer.candidate = candidate;
+            let peer = self
+                .peers
+                .entry(conn_id.to_string())
+                .or_insert_with(|| PeerState::new(address.to_string(), updated_at));
+            if peer.candidate.is_none()
+                && let Some(candidate) = candidate
+            {
+                peer.candidate = Some(candidate.to_string());
             }
         }
         self.drop_replaced_connections(conn_id, address);
         self.peers.get_mut(conn_id)
     }
 
-    /// Drop earlier rows for this socket and bootstrap name.
+    /// Drop earlier rows for this socket that already carry this connection's candidate.
     ///
-    /// Both candidates being absent counts as the same name. The removed connection ids are
-    /// remembered so a late span cannot restore them.
+    /// A missing candidate is not a name. Two connections that have not been named yet both stay,
+    /// and a named row is not closed by a later span that still has no candidate. The removed
+    /// connection ids are remembered so a late span cannot restore them.
     fn drop_replaced_connections(&mut self, conn_id: &str, address: &str) {
-        let candidate = self.peers.get(conn_id).and_then(|peer| peer.candidate.clone());
+        let Some(candidate) = self.peers.get(conn_id).and_then(|peer| peer.candidate.clone()) else {
+            return;
+        };
         let stale: Vec<String> = self
             .peers
             .iter()
             .filter(|(id, peer)| {
-                id.as_str() != conn_id && peer.address == address && peer.candidate.as_deref() == candidate.as_deref()
+                id.as_str() != conn_id
+                    && peer.address == address
+                    && peer.candidate.as_deref() == Some(candidate.as_str())
             })
             .map(|(id, _)| id.clone())
             .collect();
