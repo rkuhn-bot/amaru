@@ -1170,16 +1170,16 @@ mod tests {
     fn a_superseded_connect_is_not_handed_to_the_next_dial() {
         let timeout = Duration::from_secs(10);
         let (network, dialer, mut rx) = setup_connector(timeout);
-        let closed: Arc<Mutex<Vec<ConnectionId>>> = Arc::default();
-        let seen = closed.clone();
+        let reset: Arc<Mutex<Vec<ConnectionId>>> = Arc::default();
+        let seen = reset.clone();
         let rt = tokio::runtime::Runtime::new().unwrap();
         let mut running = network.run(rt.handle());
         running.breakpoint(
             "connect",
             |eff| matches!(eff, Effect::External { effect, .. } if effect.is::<ConnectEffect>()),
         );
-        running.override_external_effect::<CloseEffect>(usize::MAX, move |effect| {
-            seen.lock().expect("closed sockets").push(effect.conn);
+        running.override_external_effect::<ResetEffect>(usize::MAX, move |effect| {
+            seen.lock().expect("reset sockets").push(effect.conn);
             OverrideResult::handled(Ok(()))
         });
 
@@ -1245,7 +1245,7 @@ mod tests {
         running.complete_external(&second_worker, Ok::<ConnectionId, ConnectError>(second_conn));
         running.run(Run::skip_wakeups());
         assert!(rx.drain().next().is_none(), "the replaced address is not the new dial");
-        assert_eq!(*closed.lock().expect("closed sockets"), vec![second_conn]);
+        assert_eq!(*reset.lock().expect("reset sockets"), vec![second_conn]);
 
         running.enqueue_msg(&dialer, [DialerMsg::Dial { id: DialId::new(4), peer: first, alternatives: Vec::new() }]);
         running.run(Run::skip_wakeups()).assert_breakpoint("connect");
