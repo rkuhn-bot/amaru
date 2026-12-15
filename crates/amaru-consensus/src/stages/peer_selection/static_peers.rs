@@ -156,7 +156,11 @@ impl PeerSelection {
         Some(previous)
     }
 
-    /// Drop a socket that a configured hostname no longer resolves to.
+    /// A configured hostname no longer resolves to this socket.
+    ///
+    /// An in-flight dial is cancelled. A live bearer is lowered to [`MiniProtocolUse::None`]
+    /// and left in place, so the cold path disconnects it once the connection reports that
+    /// use. The name binding is dropped either way.
     pub(super) async fn retire_replaced_static(&mut self, peer: Peer, eff: &Effects<PeerSelectionMsg>) {
         self.dial_holdoff.remove(&PeerCandidate::from(peer));
         self.carried_dial.remove(&peer);
@@ -168,11 +172,24 @@ impl PeerSelection {
         if matches!(outbound, Some(OutboundIntent::Dialing { .. })) {
             eff.send(&self.dialer, amaru_protocols::dialer::DialerMsg::Cancel(peer)).await;
         }
-        if let Some(bearer) = inbound {
-            eff.send(&self.manager, ManagerMessage::Disconnect(peer, bearer.id)).await;
+        let now = eff.clock().await;
+        if let Some(mut bearer) = inbound {
+            lower_to_none(&mut bearer, now);
+            eff.send(
+                &self.manager,
+                ManagerMessage::SetLocalUse { peer, conn_id: bearer.id, local_use: MiniProtocolUse::None },
+            )
+            .await;
+            self.inbound_peers.insert(peer, bearer);
         }
-        if let Some(OutboundIntent::Connected(bearer)) = outbound {
-            eff.send(&self.manager, ManagerMessage::Disconnect(peer, bearer.id)).await;
+        if let Some(OutboundIntent::Connected(mut bearer)) = outbound {
+            lower_to_none(&mut bearer, now);
+            eff.send(
+                &self.manager,
+                ManagerMessage::SetLocalUse { peer, conn_id: bearer.id, local_use: MiniProtocolUse::None },
+            )
+            .await;
+            self.outbound_peers.insert(peer, OutboundIntent::Connected(bearer));
         }
     }
 
@@ -243,4 +260,9 @@ impl PeerSelection {
     pub(super) async fn remember_static(&self, peer: Peer, eff: &Effects<PeerSelectionMsg>) {
         eff.send(&self.manager, ManagerMessage::RememberStatic(peer)).await;
     }
+}
+
+fn lower_to_none(bearer: &mut super::DesiredBearer, now: Instant) {
+    bearer.set_wanted(MiniProtocolUse::None);
+    bearer.local_use_sent_at = Some(now);
 }
