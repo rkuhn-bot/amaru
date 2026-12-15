@@ -457,7 +457,12 @@ impl ConnectionProvider for TokioConnections {
                 };
                 #[cfg(test)]
                 {
-                    let park = CLOSE_PARK.lock().take();
+                    // Only the close this test named waits. Another test's close must not
+                    // take the slot, or this id is removed before the test observes it.
+                    let park = {
+                        let mut slot = CLOSE_PARK.lock();
+                        if slot.as_ref().is_some_and(|park| park.conn == conn) { slot.take() } else { None }
+                    };
                     if let Some(park) = park {
                         park.entered.notify_one();
                         let _ = park.release.await;
@@ -566,6 +571,7 @@ async fn connect_bound(local: SocketAddr, remote: SocketAddr) -> std::io::Result
 
 #[cfg(test)]
 struct ClosePark {
+    conn: ConnectionId,
     entered: Arc<tokio::sync::Notify>,
     release: tokio::sync::oneshot::Receiver<()>,
 }
@@ -748,7 +754,7 @@ mod tests {
 
         let entered = Arc::new(tokio::sync::Notify::new());
         let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        *CLOSE_PARK.lock() = Some(ClosePark { entered: Arc::clone(&entered), release: release_rx });
+        *CLOSE_PARK.lock() = Some(ClosePark { conn: id, entered: Arc::clone(&entered), release: release_rx });
         let arrived = entered.notified();
         let closing = connections.clone();
         let close = tokio::spawn(async move { closing.close(id).await });
