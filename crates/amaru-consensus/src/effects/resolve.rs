@@ -14,10 +14,13 @@
 
 //! Name resolution for [`PeerCandidate`] as a detached external effect.
 //!
-//! Resolution runs **after** a candidate is selected and **before** dialling, and yields at most
-//! one [`Peer`]. The lookup itself lives in `amaru-network` (not compiled for wasm/riscv).
+//! Resolution runs after a candidate is selected and before dialling. The
+//! effect reads a [`ResolverResource`] and keeps the first alternative, so
+//! dialling still uses at most one [`Peer`]. A missing resolver resource
+//! fails the effect. An empty lookup is still no address.
 
 use amaru_kernel::{Peer, PeerCandidate};
+use amaru_ouroboros::ResolverResource;
 use amaru_pure_stage::{BoxFuture, DurationDist, ExternalEffectAPI, Resources, SendData};
 
 use crate::performance::PeerSource;
@@ -51,22 +54,19 @@ impl ExternalEffectAPI for ResolvePeerCandidate {
     const SIMULATED_DURATION: DurationDist =
         DurationDist::UntilResolved.ignore(crate::effect_timings::effects__resolve__ResolvePeerCandidate);
 
-    fn run(self: Box<Self>, _resources: Resources) -> BoxFuture<'static, Box<dyn SendData>> {
+    fn run(self: Box<Self>, resources: Resources) -> BoxFuture<'static, Box<dyn SendData>> {
         self.wrap(|this| async move {
-            let peer = resolve_candidate(&this.candidate).await;
+            let peer = first_alternative(&resources, &this.candidate).await;
             ResolvePeerCandidateResult { candidate: this.candidate, origin: this.origin, peer }
         })
     }
 }
 
-async fn resolve_candidate(candidate: &PeerCandidate) -> Option<Peer> {
-    #[cfg(all(not(target_family = "wasm"), not(target_arch = "riscv32")))]
-    {
-        amaru_network::resolve::resolve_peer_candidate(candidate).await
-    }
-    #[cfg(any(target_family = "wasm", target_arch = "riscv32"))]
-    {
-        let _ = candidate;
-        None
-    }
+async fn first_alternative(resources: &Resources, candidate: &PeerCandidate) -> Option<Peer> {
+    // Drop the resource-map guard before the lookup. Holding it across the
+    // await would serialize every other resource.
+    #[expect(clippy::expect_used)]
+    let resolver =
+        resources.get::<ResolverResource>().expect("ResolvePeerCandidate requires a ResolverResource").clone();
+    resolver.resolve(candidate).await.into_iter().next().map(|(_, peer)| peer)
 }
