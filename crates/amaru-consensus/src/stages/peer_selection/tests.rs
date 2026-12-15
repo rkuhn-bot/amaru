@@ -512,6 +512,47 @@ fn a_configured_socket_stays_when_a_hostname_moves_off_it() {
 }
 
 #[test]
+fn a_shared_socket_stays_when_one_static_name_moves() {
+    let host_a = PeerCandidate::host("host-a.example".parse().unwrap(), 3001);
+    let host_b = PeerCandidate::host("host-b.example".parse().unwrap(), 3001);
+    let kept = TestPrep::peer("9.9.9.9:9");
+    let moved = TestPrep::peer("8.8.8.8:8");
+    let conn_id = ConnectionId::initial();
+    let mut prep = test_prep(&[]);
+    prep.extra_static.insert(host_a.clone());
+    prep.extra_static.insert(host_b.clone());
+    prep.state.target_upstream_peers = 0;
+    far_deadlines(&mut prep.state);
+    prep.state.bound.insert(host_a.clone(), kept);
+    prep.state.bound.insert(host_b.clone(), kept);
+    prep.state
+        .outbound_peers
+        .insert(kept, connected(kept, conn_id, MiniProtocolUse::Diffusion, MiniProtocolUse::Diffusion));
+    prep.resolutions.insert(host_a.clone(), vec![(NON_SRV_PRIORITY, moved)]);
+    prep.resolutions.insert(host_b.clone(), vec![(NON_SRV_PRIORITY, kept)]);
+
+    let (running, _guards, _logs) = crate::stages::peer_selection::test_setup::setup_preload(
+        &prep,
+        [PeerSelectionMsg::Resolved(ResolvePeerCandidateResult {
+            candidate: host_a.clone(),
+            origin: crate::performance::PeerSource::Static,
+            peer: Some(moved),
+        })],
+    );
+
+    let state = ps_state(&running);
+    assert_eq!(state.bound.get(&host_b).copied(), Some(kept));
+    assert_eq!(state.bound.get(&host_a).copied(), Some(moved));
+    assert!(matches!(state.outbound_peers.get(&kept), Some(OutboundIntent::Connected(_))));
+    assert!(matches!(state.outbound_peers.get(&moved), Some(OutboundIntent::Dialing { .. })));
+    let sends = manager_sends(&running);
+    assert!(!sends.iter().any(|msg| matches!(msg, ManagerMessage::ForgetStatic(peer) if *peer == kept)));
+    assert!(!sends.iter().any(|msg| matches!(msg, ManagerMessage::Disconnect(peer, _) if *peer == kept)));
+    assert!(sends.iter().any(|msg| matches!(msg, ManagerMessage::RememberStatic(peer) if *peer == moved)));
+    assert!(!dialer_sends(&running).iter().any(|msg| matches!(msg, DialerMsg::Cancel(peer) if *peer == kept)));
+}
+
+#[test]
 fn a_banned_static_peer_is_not_dialed() {
     let peer = TestPrep::peer("10.0.0.1:1");
     let mut prep = test_prep(&["10.0.0.1:1"]);

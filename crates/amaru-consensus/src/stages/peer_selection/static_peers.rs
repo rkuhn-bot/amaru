@@ -136,8 +136,9 @@ impl PeerSelection {
     /// Previous live socket of a configured hostname, when it must be dropped.
     ///
     /// The resolutions table already holds the new address when this runs, so the
-    /// previous address is the live binding. A socket the operator also listed in
-    /// `--peer` is not dropped. A literal socket candidate has no previous name.
+    /// previous address is the live binding. Only this name is unbound. The socket
+    /// stays when the operator listed it, or when another static name still resolves
+    /// to it. A literal socket candidate has no previous name.
     pub(super) async fn replace_static_resolution(
         &mut self,
         candidate: &PeerCandidate,
@@ -147,11 +148,12 @@ impl PeerSelection {
         if !self.resolves_by_name(candidate, eff).await {
             return None;
         }
-        let previous = self.bound.get(candidate).copied().filter(|bound| *bound != peer);
-        if previous.is_some() {
-            self.bound.remove(candidate);
+        let previous = self.bound.get(candidate).copied().filter(|bound| *bound != peer)?;
+        self.bound.remove(candidate);
+        if self.is_static_peer(&previous, eff).await {
+            return None;
         }
-        previous.filter(|previous| !self.static_candidates.contains(&PeerCandidate::from(*previous)))
+        Some(previous)
     }
 
     /// Drop a socket that a configured hostname no longer resolves to.
