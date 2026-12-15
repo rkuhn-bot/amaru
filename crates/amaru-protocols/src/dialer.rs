@@ -128,6 +128,8 @@ pub struct Dialer {
     manager: StageRef<ManagerMessage>,
     reports: StageRef<DialReport>,
     connection_timeout: Duration,
+    /// How long an open attempt runs before the next address starts beside it.
+    stagger_after: Duration,
     idle: Vec<StageRef<DialJob>>,
     deferred: VecDeque<DialJob>,
     workers_created: usize,
@@ -137,10 +139,20 @@ pub struct Dialer {
 
 impl Dialer {
     pub fn new(connection_timeout: Duration, manager: StageRef<ManagerMessage>, reports: StageRef<DialReport>) -> Self {
+        Self::with_stagger(connection_timeout, manager, reports, HAPPY_EYEBALLS)
+    }
+
+    fn with_stagger(
+        connection_timeout: Duration,
+        manager: StageRef<ManagerMessage>,
+        reports: StageRef<DialReport>,
+        stagger_after: Duration,
+    ) -> Self {
         Self {
             manager,
             reports,
             connection_timeout,
+            stagger_after,
             idle: Vec::new(),
             deferred: VecDeque::new(),
             workers_created: 0,
@@ -289,7 +301,7 @@ impl Dialer {
     ) {
         let Some(dial) = self.dials.get_mut(&head) else {
             if let Ok(conn_id) = result {
-                close_socket(eff, peer, conn_id).await;
+                reset_socket(eff, peer, conn_id).await;
             }
             return;
         };
@@ -312,7 +324,9 @@ impl Dialer {
                 self.report(DialReport::Established { id, peer, conn_id }, eff).await;
             }
             Ok(conn_id) => {
-                close_socket(eff, peer, conn_id).await;
+                // A success we are not handing over is a loser, or a dial that was cancelled.
+                // Reset drops it without a graceful close. It is not a connect failure.
+                reset_socket(eff, peer, conn_id).await;
             }
             Err(err) if wanted && !settled => {
                 info!(protocols::manager::peer::CONNECT_FAILED, peer, error = err.to_string());
@@ -394,7 +408,8 @@ impl Dialer {
         }) else {
             return;
         };
-        let id = eff.schedule_after(DialerMsg::Next { head, generation }, HAPPY_EYEBALLS).await;
+        let delay = self.stagger_after;
+        let id = eff.schedule_after(DialerMsg::Next { head, generation }, delay).await;
         if let Some(dial) = self.dials.get_mut(&head) {
             dial.stagger = Some(id);
         }
@@ -501,8 +516,8 @@ pub async fn stage(mut state: Dialer, msg: DialerMsg, eff: Effects<DialerMsg>) -
     state
 }
 
-async fn close_socket(eff: &Effects<DialerMsg>, peer: Peer, conn_id: ConnectionId) {
-    if let Err(err) = Network::new(eff).close(conn_id).await {
+async fn reset_socket(eff: &Effects<DialerMsg>, peer: Peer, conn_id: ConnectionId) {
+    if let Err(err) = Network::new(eff).reset(conn_id).await {
         debug!(protocols::manager::peer::CLOSE_FAILED, peer, error = err.to_string());
     }
 }
@@ -554,7 +569,7 @@ mod tests {
 
     use super::*;
     use crate::{
-        network_effects::{CloseEffect, ConnectEffect, ConnectError},
+        network_effects::{ConnectEffect, ConnectError, ResetEffect},
         peer_tracking::InMemoryPeerTracking,
         peer_tracking_effects::RecordConnectFailedEffect,
     };
@@ -714,7 +729,7 @@ mod tests {
     }
 
     #[test]
-    fn a_cancelled_connect_closes_the_socket_and_records_nothing() {
+    fn a_cancelled_connect_resets_the_socket_and_records_nothing() {
         let timeout = Duration::from_secs(10);
         let (mut network, dialer, mut rx) = setup_connector(timeout);
         let recorder = install_tracking(&mut network);
@@ -726,8 +741,8 @@ mod tests {
             "connect",
             |eff| matches!(eff, Effect::External { effect, .. } if effect.is::<ConnectEffect>()),
         );
-        running.override_external_effect::<CloseEffect>(usize::MAX, move |effect| {
-            seen.lock().expect("closed sockets").push(effect.conn);
+        running.override_external_effect::<ResetEffect>(usize::MAX, move |effect| {
+            seen.lock().expect("reset sockets").push(effect.conn);
             OverrideResult::handled(Ok(()))
         });
 
@@ -750,7 +765,43 @@ mod tests {
 
         assert!(rx.drain().next().is_none());
         assert!(recorder.connect_failures().is_empty());
-        assert_eq!(*closed.lock().expect("closed sockets"), vec![conn_id]);
+        assert_eq!(*closed.lock().expect("reset sockets"), vec![conn_id]);
+    }
+
+    #[test]
+    fn a_later_success_is_reset() {
+        let timeout = Duration::from_secs(10);
+        let mut network = SimulationBuilder::default().with_mailbox_size(64);
+        let (manager_out, mut rx) = network.output::<ManagerMessage>("manager", 64);
+        let connector = network.stage("connector", stage);
+        let dialer = network.wire_up(
+            connector,
+            Dialer::with_stagger(timeout, manager_out, amaru_pure_stage::StageRef::blackhole(), Duration::ZERO),
+        );
+        let reset: Arc<Mutex<Vec<ConnectionId>>> = Arc::default();
+        let seen = reset.clone();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let mut running = network.run(rt.handle());
+        running.override_external_effect::<ResetEffect>(usize::MAX, move |effect| {
+            seen.lock().expect("reset sockets").push(effect.conn);
+            OverrideResult::handled(Ok(()))
+        });
+
+        let first = Peer::for_test(4600);
+        let second = Peer::for_test(4601);
+        let mut ids = ConnectionId::initial();
+        let winner = ids.get_and_increment();
+        let loser = ids.get_and_increment();
+        running.override_external_effect::<ConnectEffect>(usize::MAX, move |effect| {
+            let conn_id = if effect.peer == first { winner } else { loser };
+            OverrideResult::handled(Ok(conn_id))
+        });
+        running.enqueue_msg(&dialer, [DialerMsg::Dial { id: DialId::new(1), peer: first, alternatives: vec![second] }]);
+        running.run(Run::skip_and_resolve()).assert_idle();
+
+        assert_eq!(rx.drain().collect::<Vec<_>>(), vec![ManagerMessage::Dialed(first, winner)]);
+        assert_eq!(*reset.lock().expect("reset sockets"), vec![loser]);
+        assert!(running.get_state(&dialer).expect("dialer idle").dials.is_empty());
     }
 
     #[test]
