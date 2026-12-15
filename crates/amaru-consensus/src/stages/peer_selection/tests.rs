@@ -2139,8 +2139,12 @@ fn a_lost_disconnect_is_sent_again_after_three_rounds() {
     let (mut running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Tick);
     assert_eq!(disconnects(&running), vec![(peer, conn_id)]);
 
-    let after = running.now() + 3 * super::TICK_INTERVAL + Duration::from_millis(50);
-    drive_until(&mut running, after);
+    let started = running.now();
+    // Two later rounds are not enough. The send round itself does not count.
+    drive_until(&mut running, started + 2 * super::TICK_INTERVAL + Duration::from_millis(50));
+    assert_eq!(disconnects(&running), vec![(peer, conn_id)]);
+
+    drive_until(&mut running, started + 3 * super::TICK_INTERVAL + Duration::from_millis(50));
     assert_eq!(disconnects(&running), vec![(peer, conn_id), (peer, conn_id)]);
     let state = ps_state(&running);
     let attempt = state.disconnect_sent.get(&conn_id).expect("attempt still tracked");
