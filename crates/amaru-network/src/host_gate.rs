@@ -179,16 +179,28 @@ impl<C: MonoClock> HostGate<C> {
             flight.wants_reserved.store(true, Ordering::SeqCst);
         }
         let Some(permit) = self.acquire(&flight, deadline).await else {
-            self.give_up(&key, &flight);
+            self.give_up(&key, &flight.tx);
             return timed_out(&key);
         };
         let gate = self.clone();
         let key_for_task = key.clone();
         let host = host.to_string();
         let lookup = Arc::clone(&self.inner.lookup);
+        let tx = flight.tx.clone();
         let mut handle = tokio::task::spawn_blocking(move || {
-            let found = lookup(&host, port);
-            gate.finish(&key_for_task, found.clone());
+            // The deadline can win the select and drop this task's handle. A panic then
+            // has to release the name itself; nobody is left to observe the join error.
+            let found = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| lookup(&host, port)));
+            let found = match found {
+                Ok(found) => {
+                    gate.finish(&key_for_task, found.clone());
+                    found
+                }
+                Err(_) => {
+                    gate.give_up(&key_for_task, &tx);
+                    timed_out(&key_for_task)
+                }
+            };
             drop(permit);
             found
         });
@@ -197,7 +209,7 @@ impl<C: MonoClock> HostGate<C> {
             joined = &mut handle => match joined {
                 Ok(lookup) => lookup,
                 Err(_) => {
-                    self.give_up(&key, &flight);
+                    self.give_up(&key, &flight.tx);
                     timed_out(&key)
                 }
             },
@@ -256,10 +268,10 @@ impl<C: MonoClock> HostGate<C> {
         permit.map(|permit| Held { permit: Some(permit), released: Arc::clone(&self.inner.released) })
     }
 
-    fn give_up(&self, key: &str, flight: &Flight) {
+    fn give_up(&self, key: &str, tx: &watch::Sender<Note>) {
         let mut state = self.lock();
         state.inflight.remove(key);
-        let _ = flight.tx.send(Note::GaveUp);
+        let _ = tx.send(Note::GaveUp);
     }
 
     fn finish(&self, key: &str, lookup: HostLookup) {
@@ -413,6 +425,49 @@ mod tests {
         assert!(matches!(first.await.unwrap(), HostLookup::Found(_)));
         assert!(matches!(second.await.unwrap(), HostLookup::Found(_)));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    /// The caller's deadline can win while the lookup is still running. A panic after that
+    /// still has to drop the in-flight entry, or the next caller waits on it forever.
+    #[tokio::test]
+    async fn a_panicked_lookup_frees_the_name_after_its_deadline() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let started_flag = Arc::clone(&started);
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let release_rx = Arc::new(std::sync::Mutex::new(release_rx));
+        let hosts = gate(
+            ManualClock::new(),
+            std::time::Duration::from_millis(40),
+            std::time::Duration::from_secs(60),
+            GENERAL_SLOTS,
+            RESERVED_SLOTS,
+            move |_, _| {
+                let n = seen.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    started_flag.store(true, Ordering::SeqCst);
+                    let _ = release_rx.lock().unwrap_or_else(|err| err.into_inner()).recv();
+                    panic!("lookup failed");
+                }
+                found()
+            },
+        );
+        let one = hosts.clone();
+        let first = tokio::spawn(async move { one.resolve("relay.example", 3001, ResolverAdmit::General).await });
+        while !started.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        let timed = tokio::time::timeout(std::time::Duration::from_secs(1), first)
+            .await
+            .expect("the deadline returns")
+            .expect("the lookup task finishes");
+        assert!(matches!(timed, HostLookup::Failed { reason, .. } if reason == TIMEOUT_REASON));
+        release_tx.send(()).expect("release the panicked lookup");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let second = hosts.resolve("relay.example", 3001, ResolverAdmit::General).await;
+        assert!(matches!(second, HostLookup::Found(_)));
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
