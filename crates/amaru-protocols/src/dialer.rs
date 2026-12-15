@@ -1272,8 +1272,8 @@ mod tests {
             "connect",
             |eff| matches!(eff, Effect::External { effect, .. } if effect.is::<ConnectEffect>()),
         );
-        running.override_external_effect::<CloseEffect>(usize::MAX, move |effect| {
-            seen.lock().expect("closed sockets").push(effect.conn);
+        running.override_external_effect::<ResetEffect>(usize::MAX, move |effect| {
+            seen.lock().expect("reset sockets").push(effect.conn);
             OverrideResult::handled(Ok(()))
         });
 
@@ -1320,7 +1320,7 @@ mod tests {
         running.complete_external(&second_worker, Ok::<ConnectionId, ConnectError>(second_conn));
         running.run(Run::skip_wakeups());
         assert_eq!(rx.drain().collect::<Vec<_>>(), vec![ManagerMessage::Dialed(second, second_conn)]);
-        assert!(closed.lock().expect("closed sockets").is_empty());
+        assert!(closed.lock().expect("reset sockets").is_empty());
     }
 
     #[test]
