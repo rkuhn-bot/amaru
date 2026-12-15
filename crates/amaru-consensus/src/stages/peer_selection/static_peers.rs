@@ -164,7 +164,6 @@ impl PeerSelection {
     /// The name binding is dropped either way.
     pub(super) async fn retire_replaced_static(&mut self, peer: Peer, eff: &Effects<PeerSelectionMsg>) {
         self.dial_holdoff.remove(&PeerCandidate::from(peer));
-        self.carried_dial.remove(&peer);
         self.unbind_peer(&peer);
         let inbound = self.inbound_peers.remove(&peer);
         let outbound = self.outbound_peers.remove(&peer);
