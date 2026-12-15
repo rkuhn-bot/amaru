@@ -422,9 +422,13 @@ async fn resolve_srv<C: host_gate::MonoClock>(
         }
         Err(error) => return LookupResult::failed(query, error.to_string()),
     };
+    let answered = lookup.answers().len();
     let records = ordered_usable_srv(lookup.answers().iter().filter_map(srv_choice));
     if records.is_empty() {
-        return LookupResult::failed(query, "no viable SRV address").with_class(LookupClass::NoData);
+        // An empty answer is a missing name. Records we cannot use are not that:
+        // the previous addresses stay.
+        let class = if answered == 0 { LookupClass::NoData } else { LookupClass::Other };
+        return LookupResult::failed(query, "no viable SRV address").with_class(class);
     }
     let record_ttls = records.iter().map(|record| record.ttl).collect();
     let mut peers = Vec::new();
