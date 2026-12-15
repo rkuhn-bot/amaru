@@ -18,7 +18,8 @@
 //! [`Resolver`](amaru_ouroboros::Resolver). This client loads the system DNS
 //! configuration. A host name yields the first viable A/AAAA from a blocking
 //! `getaddrinfo`, behind the resolver's semaphores. SRV lookup uses the hickory
-//! client and returns every usable target. Duplicate addresses are dropped.
+//! client. Each target hostname uses that same `getaddrinfo` admission.
+//! Duplicate addresses are dropped.
 //! The peer-selection effect keeps the first alternative; probe uses the whole
 //! list.
 //!
@@ -127,7 +128,7 @@ async fn lookup<C: host_gate::MonoClock>(
     match candidate {
         PeerCandidate::Socket(peer) => LookupResult::addresses(vec![(NON_SRV_PRIORITY, *peer)]),
         PeerCandidate::Host { host, port } => host_result(hosts.resolve(host.as_str(), *port, admit).await),
-        PeerCandidate::Srv { name } => resolve_srv(dns, name).await,
+        PeerCandidate::Srv { name } => resolve_srv(dns, hosts, name, admit).await,
     }
 }
 
@@ -191,7 +192,12 @@ fn ordered_usable_srv(records: impl IntoIterator<Item = SrvChoice>) -> Vec<SrvCh
 /// The query name is the one specified on [`Resolver`](amaru_ouroboros::Resolver).
 /// Every usable target that resolves to a peer is returned, in that priority
 /// order, with duplicate addresses dropped.
-async fn resolve_srv(dns: &TokioResolver, name: &DnsName) -> LookupResult {
+async fn resolve_srv<C: host_gate::MonoClock>(
+    dns: &TokioResolver,
+    hosts: &host_gate::HostGate<C>,
+    name: &DnsName,
+    admit: ResolverAdmit,
+) -> LookupResult {
     let query = cardano_srv_name(name);
     let lookup = match dns.srv_lookup(query.as_str()).await {
         Ok(lookup) => lookup,
@@ -201,7 +207,7 @@ async fn resolve_srv(dns: &TokioResolver, name: &DnsName) -> LookupResult {
     let mut peers = Vec::new();
     let mut seen = BTreeSet::new();
     for record in records {
-        if let HostLookup::Found(peer) = resolve_host(&record.target, record.port).await
+        if let HostLookup::Found(peer) = resolve_host(hosts, &record.target, record.port, admit).await
             && seen.insert(peer)
         {
             peers.push((record.priority, peer));
@@ -210,28 +216,20 @@ async fn resolve_srv(dns: &TokioResolver, name: &DnsName) -> LookupResult {
     if peers.is_empty() { LookupResult::failed(query, "no viable SRV address") } else { LookupResult::addresses(peers) }
 }
 
-async fn resolve_host(host: &str, port: u16) -> HostLookup {
+/// A literal address skips `getaddrinfo`. A hostname uses the same admission as a host candidate.
+async fn resolve_host<C: host_gate::MonoClock>(
+    hosts: &host_gate::HostGate<C>,
+    host: &str,
+    port: u16,
+    admit: ResolverAdmit,
+) -> HostLookup {
     if let Ok(ip) = host.parse::<IpAddr>() {
         return match first_viable_peer(std::iter::once(SocketAddr::new(ip, port))) {
             Some(peer) => HostLookup::Found(peer),
             None => HostLookup::Empty,
         };
     }
-    let candidate = format!("{host}:{port}");
-    let addrs = {
-        let looked_up = tokio::net::lookup_host(candidate.as_str()).await;
-        match looked_up {
-            Ok(addrs) => Ok(addrs.collect::<Vec<_>>()),
-            Err(error) => Err(error.to_string()),
-        }
-    };
-    match addrs {
-        Ok(addrs) => match first_viable_peer(addrs) {
-            Some(peer) => HostLookup::Found(peer),
-            None => HostLookup::Failed { candidate, reason: "no viable address".to_string() },
-        },
-        Err(reason) => HostLookup::Failed { candidate, reason },
-    }
+    hosts.resolve(host, port, admit).await
 }
 
 /// CIP-0155 query name from [`Resolver`](amaru_ouroboros::Resolver).
