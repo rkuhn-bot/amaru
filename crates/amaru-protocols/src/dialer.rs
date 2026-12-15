@@ -17,7 +17,7 @@
 //! [`DialerMsg::Dial`] starts at most one dial per peer. The addresses of that dial are
 //! tried in order. The next address starts when the current one fails, and also while it
 //! is still open, 250ms after the attempt began. The first success is handed to the
-//! manager. A later success of the same dial closes its socket. [`DialerMsg::Cancel`]
+//! manager. A later success of the same dial resets its socket. [`DialerMsg::Cancel`]
 //! drops a queued dial, or marks a running connect cancelled.
 //!
 //! At most [`DEFAULT_PARALLEL_CONNECTION`] attempts run at once, across every dial. A
@@ -197,7 +197,7 @@ impl Dialer {
         // A connect this attempt no longer lists must not start from the previous queue.
         self.deferred.retain(|job| job.head != peer || job.peer == peer || wanted_alts.contains(&job.peer));
         // A cancelled connect that is still open is taken over. An address this dial
-        // does not want is closed when it finishes, and the head is queued when it is
+        // does not want is reset when it finishes, and the head is queued when it is
         // not already connecting. An address the new attempt lists stays open, including
         // one an earlier attempt had already given up.
         let start_head = if let Some(dial) = self.dials.get_mut(&peer) {
@@ -308,7 +308,7 @@ impl Dialer {
         dial.open.remove(&peer);
         if dial.superseded.remove(&peer) {
             if let Ok(conn_id) = result {
-                close_socket(eff, peer, conn_id).await;
+                reset_socket(eff, peer, conn_id).await;
             }
             return;
         }
@@ -1024,19 +1024,19 @@ mod tests {
     }
 
     #[test]
-    fn a_taken_over_dial_closes_an_address_it_no_longer_wants() {
+    fn a_taken_over_dial_resets_an_address_it_no_longer_wants() {
         let timeout = Duration::from_secs(10);
         let (network, dialer, mut rx) = setup_connector(timeout);
-        let closed: Arc<Mutex<Vec<ConnectionId>>> = Arc::default();
-        let seen = closed.clone();
+        let reset: Arc<Mutex<Vec<ConnectionId>>> = Arc::default();
+        let seen = reset.clone();
         let rt = tokio::runtime::Runtime::new().unwrap();
         let mut running = network.run(rt.handle());
         running.breakpoint(
             "connect",
             |eff| matches!(eff, Effect::External { effect, .. } if effect.is::<ConnectEffect>()),
         );
-        running.override_external_effect::<CloseEffect>(usize::MAX, move |effect| {
-            seen.lock().expect("closed sockets").push(effect.conn);
+        running.override_external_effect::<ResetEffect>(usize::MAX, move |effect| {
+            seen.lock().expect("reset sockets").push(effect.conn);
             OverrideResult::handled(Ok(()))
         });
 
@@ -1074,7 +1074,7 @@ mod tests {
         running.complete_external(&second_worker, Ok::<ConnectionId, ConnectError>(second_conn));
         running.run(Run::skip_wakeups());
         assert!(rx.drain().next().is_none(), "the replaced address is not handed over");
-        assert_eq!(*closed.lock().expect("closed sockets"), vec![second_conn]);
+        assert_eq!(*reset.lock().expect("reset sockets"), vec![second_conn]);
 
         running.complete_external(&first_worker, Ok::<ConnectionId, ConnectError>(first_conn));
         running.run(Run::skip_and_resolve()).assert_idle();
