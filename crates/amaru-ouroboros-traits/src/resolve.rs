@@ -16,9 +16,19 @@
 
 #[cfg(any(test, feature = "test-utils"))]
 use std::collections::BTreeMap;
-use std::{pin::Pin, sync::Arc};
+use std::{pin::Pin, sync::Arc, time::Duration};
 
 use amaru_kernel::{Peer, PeerCandidate};
+
+/// Which semaphore slots a host lookup may take.
+///
+/// [`ResolverAdmit::General`] is the shared pool. [`ResolverAdmit::Reserved`] may
+/// also take the slots kept for static and local-root names when that pool is full.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ResolverAdmit {
+    General,
+    Reserved,
+}
 
 /// Priority of an address that did not come from an SRV record.
 ///
@@ -46,18 +56,32 @@ pub struct LookupFailure {
 pub struct LookupResult {
     pub alternatives: Vec<(u16, Peer)>,
     pub failure: Option<LookupFailure>,
+    /// How long the caller may treat this answer as current.
+    ///
+    /// `None` when the lookup was not cached. A host lookup that reached
+    /// `getaddrinfo` uses [`HOST_LOOKUP_TTL`].
+    pub ttl: Option<Duration>,
 }
+
+/// Fixed validity of a host lookup. `getaddrinfo` does not return a record TTL.
+pub const HOST_LOOKUP_TTL: Duration = Duration::from_secs(60);
 
 impl LookupResult {
     pub fn addresses(alternatives: Vec<(u16, Peer)>) -> Self {
-        Self { alternatives, failure: None }
+        Self { alternatives, failure: None, ttl: None }
     }
 
     pub fn failed(candidate: impl Into<String>, reason: impl Into<String>) -> Self {
         Self {
             alternatives: Vec::new(),
             failure: Some(LookupFailure { candidate: candidate.into(), reason: reason.into() }),
+            ttl: None,
         }
+    }
+
+    pub fn with_ttl(mut self, ttl: Duration) -> Self {
+        self.ttl = Some(ttl);
+        self
     }
 }
 
@@ -73,6 +97,15 @@ impl LookupResult {
 ///   weighted sampling. Each item uses the record's priority and port.
 pub trait Resolver: Send + Sync + 'static {
     fn resolve(&self, candidate: &PeerCandidate) -> BoxFuture<'static, LookupResult>;
+
+    /// Resolve `candidate`, taking slots according to `admit`.
+    ///
+    /// The default ignores `admit` and calls [`Self::resolve`]. A resolver that
+    /// limits concurrent host lookups overrides this.
+    fn resolve_for(&self, candidate: &PeerCandidate, admit: ResolverAdmit) -> BoxFuture<'static, LookupResult> {
+        let _ = admit;
+        self.resolve(candidate)
+    }
 }
 
 /// This type alias makes the signature above easier to write.
