@@ -3107,7 +3107,6 @@ For information on how to use and filter these traces, see [monitoring/README.md
 | `inbound_refused` | `event` | info | public | An inbound handshake was refused because the hard inbound limit is full | peer, conn_id |  |
 | `inbound_transient` | `event` | debug | public | An inbound handshake was kept only long enough to answer. The downstream soft limit is full. The bearer is initiator-only and closes after 1s. | peer, conn_id |  |
 | `local_use_applied` | `event` | info | public | The connection finished converging to this local use | peer, conn_id, local_use |  |
-| `remove` | `span` |  | public | A peer was removed from the manager | peer |  |
 | `set_local_use` | `event` | info | public | A change of local use was requested on a connection | peer, conn_id, local_use |  |
 
 <details><summary>span: `accepted`</summary>
@@ -3252,14 +3251,6 @@ For information on how to use and filter these traces, see [monitoring/README.md
 | `peer` | `string` | ✓ |
 | `conn_id` | `integer` | ✓ |
 | `local_use` | `string` | ✓ |
-
-</details>
-
-<details><summary>span: `remove`</summary>
-
-| field | type | required |
-| --- | --- | --- |
-| `peer` | `string` | ✓ |
 
 </details>
 
