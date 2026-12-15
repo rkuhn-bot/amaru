@@ -1025,7 +1025,8 @@ impl PeerSelection {
                     }
                     self.carried_dial.remove(&peer);
                     self.unbind_peer(&peer);
-                    self.demoted_until.remove(&peer);
+                    // The inbound that parked this dial may still be lowered.
+                    self.forget_demotion(peer);
                     debug!(
                         protocols::peer_selection::peer::DISCONNECTED,
                         peer,

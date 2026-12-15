@@ -1581,6 +1581,40 @@ fn an_outbound_close_while_the_inbound_is_up_ends_the_carried_dial() {
 }
 
 #[test]
+fn an_outbound_close_keeps_a_lowered_inbound_down() {
+    let peer = TestPrep::peer("9.9.9.9:9");
+    let mut ids = ConnectionId::initial();
+    let inbound_id = ids.get_and_increment();
+    let outbound_id = ids.get_and_increment();
+    let mut prep = test_prep(&[]);
+    prep.state.target_upstream_peers = 1;
+    far_deadlines(&mut prep.state);
+    let mut inbound = adopt(
+        &view_conn(peer, inbound_id, ConnectionDirection::Inbound, MiniProtocolUse::Diffusion),
+        MiniProtocolUse::None,
+    );
+    inbound.local_use_sent_at = Some(sim_t0());
+    prep.state.inbound_peers.insert(peer, inbound);
+    prep.state.carried_dial.insert(peer, carried_dial(relay(), inbound_id));
+    prep.state.demoted_until.insert(peer, sim_t0() + Duration::from_secs(24 * 60 * 60));
+    let mut view = close_at_start(peer, outbound_id);
+    view.connections = vec![view_conn(peer, inbound_id, ConnectionDirection::Inbound, MiniProtocolUse::Diffusion)];
+    prep.scripted_view = Some(view);
+
+    let (running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Tick);
+
+    let state = ps_state(&running);
+    assert!(state.carried_dial.is_empty());
+    assert_eq!(state.inbound_peers.get(&peer).expect("inbound kept").wanted, MiniProtocolUse::None);
+    assert!(state.demoted_until.contains_key(&peer));
+    assert!(!manager_sends(&running).iter().any(|msg| matches!(
+        msg,
+        ManagerMessage::SetLocalUse { peer: got, local_use, .. }
+            if *got == peer && *local_use == MiniProtocolUse::Diffusion
+    )));
+}
+
+#[test]
 fn a_carried_dial_is_due_when_its_lost_deadline_passes() {
     let peer = TestPrep::peer("9.9.9.9:9");
     let mut prep = test_prep(&[]);
