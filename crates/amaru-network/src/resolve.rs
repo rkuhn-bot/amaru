@@ -304,6 +304,15 @@ async fn query_hickory(dns: &TokioResolver, host: &str, port: u16) -> NameQuery 
             Ok(None) | Err(_) => break,
         }
     }
+    // `join_next` stops at the deadline. A family that already finished is still in the
+    // set; aborting without taking it would report that answer as a timeout.
+    while let Some(joined) = tasks.try_join_next() {
+        match joined {
+            Ok(FamilyQuery::V6(answer)) => v6 = answer,
+            Ok(FamilyQuery::V4(answer)) => v4 = answer,
+            Err(_) => {}
+        }
+    }
     tasks.abort_all();
     combine_families(v6, v4)
 }
