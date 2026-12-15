@@ -438,18 +438,35 @@ impl ConnectionProvider for TokioConnections {
         let resource = self.inner.clone();
         Box::pin(
             async move {
-                let connection = resource.connections.lock().remove(&conn).ok_or_else(|| {
-                    // TODO: figure out how to not raise an error for a connection that has simply been closed already
-                    std::io::Error::other(format!("connection {conn} not found for close"))
-                })?;
-                connection.cancel.cancel();
+                // Stay in the map until shutdown finishes. `reset` looks the id up there to set
+                // `SO_LINGER` 0 on the socket this task is still holding.
+                let (writer, reader, cancel) = {
+                    let guard = resource.connections.lock();
+                    let connection = guard
+                        .get(&conn)
+                        .ok_or_else(|| std::io::Error::other(format!("connection {conn} not found for close")))?;
+                    (Arc::clone(&connection.writer), Arc::clone(&connection.reader), connection.cancel.clone())
+                };
+                #[cfg(test)]
                 {
-                    // Send or recv drops its guard when it observes the cancel.
-                    let mut writer = connection.writer.lock().await;
-                    writer.shutdown().await?;
-                    let _reader = connection.reader.lock().await;
+                    let park = CLOSE_PARK.lock().take();
+                    if let Some(park) = park {
+                        park.entered.notify_one();
+                        let _ = park.release.await;
+                    }
                 }
-                Ok(())
+                cancel.cancel();
+                let shutdown = async {
+                    // Send or recv drops its guard when it observes the cancel.
+                    let mut writer = writer.lock().await;
+                    writer.shutdown().await?;
+                    let _reader = reader.lock().await;
+                    Ok(())
+                }
+                .await;
+                // `reset` may have removed the id while shutdown was in progress.
+                resource.connections.lock().remove(&conn);
+                shutdown
             }
             .instrument(debug_span!(network::connection::CLOSE,).into()),
         )
@@ -548,6 +565,16 @@ async fn connect_bound(local: SocketAddr, remote: SocketAddr) -> std::io::Result
     socket.bind(local)?;
     socket.connect(remote).await
 }
+
+#[cfg(test)]
+struct ClosePark {
+    entered: Arc<tokio::sync::Notify>,
+    release: tokio::sync::oneshot::Receiver<()>,
+}
+
+/// When set, `close` waits after it has looked the id up and before it cancels.
+#[cfg(test)]
+static CLOSE_PARK: Mutex<Option<ClosePark>> = Mutex::new(None);
 
 fn connection_closed() -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::BrokenPipe, "connection closed")
@@ -682,6 +709,56 @@ mod tests {
         timeout(Duration::from_secs(1), connections.reset(id)).await??;
         let recv_result = timeout(Duration::from_secs(1), recv).await??;
         assert_eq!(recv_result.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
+
+        server.abort();
+        Ok(())
+    }
+
+    /// `close` leaves the id in the map until shutdown returns, so `reset` can still set linger.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn reset_reaches_a_connection_close_is_shutting_down() -> anyhow::Result<()> {
+        struct ClearPark;
+        impl Drop for ClearPark {
+            fn drop(&mut self) {
+                *CLOSE_PARK.lock() = None;
+            }
+        }
+        let _clear = ClearPark;
+
+        let listener = listener_with_small_recv_window()?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await?;
+            let _held = stream;
+            std::future::pending::<std::io::Result<()>>().await
+        });
+
+        let connections = TokioConnections::new(1024);
+        let id = connections.connect(Peer::try_from(addr)?, Duration::from_secs(1)).await?;
+        let sending = connections.clone();
+        let payload: NonEmptyBytes = Bytes::from(vec![0u8; 1024 * 1024]).try_into().expect("non-empty");
+        let send = tokio::spawn(async move { sending.send(id, payload).await });
+
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!send.is_finished(), "send should block once the peer stops reading");
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+        *CLOSE_PARK.lock() = Some(ClosePark { entered: Arc::clone(&entered), release: release_rx });
+        let arrived = entered.notified();
+        let closing = connections.clone();
+        let close = tokio::spawn(async move { closing.close(id).await });
+        timeout(Duration::from_secs(1), arrived).await?;
+        assert!(connections.local_addr(id).await.is_ok(), "close still holds the id");
+
+        let resetting = connections.clone();
+        let reset = tokio::spawn(async move { resetting.reset(id).await });
+        release_tx.send(()).expect("close is waiting");
+        timeout(Duration::from_secs(1), reset).await??.expect("reset finds the socket close is holding");
+        timeout(Duration::from_secs(1), close).await???;
+        let send_result = timeout(Duration::from_secs(1), send).await??;
+        assert_eq!(send_result.unwrap_err().kind(), std::io::ErrorKind::BrokenPipe);
 
         server.abort();
         Ok(())
