@@ -23,6 +23,7 @@ use amaru_consensus::{
         forge_block::{self, AdoptedTip, ForgeBlock, ForgeBlockMsg},
         mempool::{self, MempoolStageState},
         peer_selection::{self, PeerSelection, PeerSelectionMsg},
+        resolver_reload::{self, ResolverReload, ResolverReloadMsg},
         select_chain::{self, SelectChain, SelectChainMsg},
         track_peers::{self, TrackPeers, TrackPeersMsg},
         validate_block::{self, ValidateBlock, ValidateBlockMsg},
@@ -268,7 +269,13 @@ pub fn build_stage_graph(
             manager_stage.clone(),
         ),
     );
-    NodeStages { manager_stage, mempool_stage, forge_stage }
+    let resolver_reload = stage_graph.stage("resolver_reload", resolver_reload::stage);
+    let resolver_reload_ref = resolver_reload.sender();
+    let resolver_reload = stage_graph.wire_up(resolver_reload, ResolverReload::default());
+    #[expect(clippy::expect_used)]
+    stage_graph.preload(&resolver_reload, [ResolverReloadMsg::Start]).expect("resolver reload must be scheduled");
+
+    NodeStages { manager_stage, mempool_stage, forge_stage, resolver_reload: resolver_reload_ref }
 }
 
 /// This data types encapsulates stage references that we need to export in order to
@@ -278,6 +285,7 @@ pub struct NodeStages {
     pub manager_stage: StageRef<ManagerMessage>,
     pub mempool_stage: StageRef<MempoolMsg>,
     pub forge_stage: Option<StageRef<ForgeBlockMsg>>,
+    pub resolver_reload: StageRef<ResolverReloadMsg>,
 }
 
 impl NodeStages {

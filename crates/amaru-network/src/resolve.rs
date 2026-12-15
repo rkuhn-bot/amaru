@@ -16,12 +16,15 @@
 //!
 //! What each candidate resolves to, and in what order, is defined on
 //! [`Resolver`](amaru_ouroboros::Resolver). This client loads the system DNS
-//! configuration. A host name yields the first viable A/AAAA from a blocking
-//! `getaddrinfo`, behind the resolver's semaphores. SRV lookup uses the hickory
-//! client. Each target hostname uses that same `getaddrinfo` admission.
-//! Duplicate addresses are dropped.
-//! The peer-selection effect keeps the first alternative; probe uses the whole
-//! list.
+//! configuration. A host name is a hickory A and AAAA lookup, run together,
+//! bounded by 3 seconds. Either family is enough. `NXDOMAIN` and an empty
+//! answer fall back to a blocking `getaddrinfo` behind the resolver's
+//! semaphores. A timeout or a server failure does not. A name the global
+//! resolver answers, including a public address for a VPN-internal name, is
+//! not checked with `getaddrinfo`. SRV lookup uses the hickory client.
+//! Each target hostname uses that same `getaddrinfo` admission. Duplicate
+//! addresses are dropped. The peer-selection effect keeps the first
+//! alternative; probe uses the whole list.
 //!
 //! A missing or unreadable config fails construction. Lookup failures stay
 //! per-candidate: the list is empty and the reason is returned. The caller
@@ -32,7 +35,8 @@ use std::{
     collections::BTreeSet,
     fmt,
     net::{IpAddr, SocketAddr, ToSocketAddrs},
-    sync::Arc,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use amaru_kernel::{DnsName, Peer, PeerCandidate};
@@ -41,6 +45,7 @@ use amaru_ouroboros::{HOST_LOOKUP_TTL, LookupResult, NON_SRV_PRIORITY, Resolver,
 use amaru_pure_stage::BoxFuture;
 use hickory_resolver::{
     TokioResolver,
+    config::LookupIpStrategy,
     proto::rr::{RData, Record},
 };
 
@@ -63,12 +68,12 @@ impl std::error::Error for ResolverInitError {}
 
 /// DNS client used by the node and by `amaru peer probe`.
 ///
-/// Host lookup goes through `getaddrinfo` on a blocking thread. Eight slots
-/// are shared, and two more are kept for static and local-root names. One
-/// lookup runs per name, and its answer is reused for 60 seconds. SRV lookup
-/// uses the hickory client built from the same system configuration.
+/// Host lookup asks hickory first. `getaddrinfo` is the fallback for a name
+/// the server says is missing, behind eight shared slots and two slots kept
+/// for static and local-root names. Rebuilding this client drops only
+/// hickory's cache. SRV lookup uses the same hickory client.
 pub struct SystemResolver {
-    dns: TokioResolver,
+    dns: Arc<Mutex<TokioResolver>>,
     hosts: host_gate::HostGate<host_gate::StdClock>,
 }
 
@@ -78,9 +83,7 @@ impl SystemResolver {
     /// The Tokio node does this at start, before opening stores, so a missing
     /// or unreadable resolver config aborts instead of starving later dials.
     pub fn from_system() -> Result<Self, ResolverInitError> {
-        let builder =
-            TokioResolver::builder_tokio().map_err(|error| ResolverInitError { message: error.to_string() })?;
-        let dns = builder.build().map_err(|error| ResolverInitError { message: error.to_string() })?;
+        let dns = Arc::new(Mutex::new(load_resolver()?));
         let hosts = host_gate::HostGate::new(
             host_gate::StdClock,
             host_gate::LOOKUP_DEADLINE,
@@ -93,6 +96,14 @@ impl SystemResolver {
     }
 }
 
+fn load_resolver() -> Result<TokioResolver, ResolverInitError> {
+    let mut builder =
+        TokioResolver::builder_tokio().map_err(|error| ResolverInitError { message: error.to_string() })?;
+    // AAAA and A run together. An answer from either family is enough.
+    builder.options_mut().ip_strategy = LookupIpStrategy::Ipv6AndIpv4;
+    builder.build().map_err(|error| ResolverInitError { message: error.to_string() })
+}
+
 impl Resolver for SystemResolver {
     fn resolve(&self, candidate: &PeerCandidate) -> BoxFuture<'static, LookupResult> {
         self.resolve_for(candidate, ResolverAdmit::General)
@@ -100,9 +111,23 @@ impl Resolver for SystemResolver {
 
     fn resolve_for(&self, candidate: &PeerCandidate, admit: ResolverAdmit) -> BoxFuture<'static, LookupResult> {
         let candidate = candidate.clone();
-        let dns = self.dns.clone();
+        let dns = self.dns.lock().unwrap_or_else(|err| err.into_inner()).clone();
         let hosts = self.hosts.clone();
         Box::pin(async move { lookup(&dns, &hosts, &candidate, admit).await })
+    }
+
+    fn rebuild(&self) -> BoxFuture<'static, bool> {
+        let slot = Arc::clone(&self.dns);
+        Box::pin(async move {
+            let loaded = tokio::task::spawn_blocking(load_resolver).await;
+            match loaded {
+                Ok(Ok(dns)) => {
+                    *slot.lock().unwrap_or_else(|err| err.into_inner()) = dns;
+                    true
+                }
+                _ => false,
+            }
+        })
     }
 }
 
@@ -128,7 +153,7 @@ async fn lookup<C: host_gate::MonoClock>(
 ) -> LookupResult {
     match candidate {
         PeerCandidate::Socket(peer) => LookupResult::addresses(vec![(NON_SRV_PRIORITY, *peer)]),
-        PeerCandidate::Host { host, port } => host_result(hosts.resolve(host.as_str(), *port, admit).await),
+        PeerCandidate::Host { host, port } => resolve_hostname(dns, hosts, host.as_str(), *port, admit).await,
         PeerCandidate::Srv { name } => resolve_srv(dns, hosts, name, admit).await,
     }
 }
@@ -141,6 +166,79 @@ fn host_result(lookup: HostLookup) -> LookupResult {
         }
         HostLookup::Failed { candidate, reason } => LookupResult::failed(candidate, reason).with_ttl(HOST_LOOKUP_TTL),
         HostLookup::Empty => LookupResult::addresses(Vec::new()).with_ttl(HOST_LOOKUP_TTL),
+    }
+}
+
+enum NameQuery {
+    Answer {
+        addrs: Vec<SocketAddr>,
+        ttl: Duration,
+        record_ttls: Vec<Duration>,
+    },
+    /// The name is absent or has no address records. Fall back to `getaddrinfo`.
+    Missing,
+    /// Timeout or a server failure. Do not fall back.
+    Failed {
+        reason: String,
+    },
+}
+
+async fn resolve_hostname<C: host_gate::MonoClock>(
+    dns: &TokioResolver,
+    hosts: &host_gate::HostGate<C>,
+    host: &str,
+    port: u16,
+    admit: ResolverAdmit,
+) -> LookupResult {
+    let started = Instant::now();
+    let query = query_hickory(dns, host, port).await;
+    let fallback = match &query {
+        NameQuery::Missing => {
+            let left = hosts.budget().saturating_sub(started.elapsed());
+            if left.is_zero() { None } else { Some(hosts.resolve_within(host, port, admit, left).await) }
+        }
+        NameQuery::Answer { .. } | NameQuery::Failed { .. } => None,
+    };
+    decide(host, port, query, fallback)
+}
+
+async fn query_hickory(dns: &TokioResolver, host: &str, port: u16) -> NameQuery {
+    let lookup = match tokio::time::timeout(host_gate::LOOKUP_DEADLINE, dns.lookup_ip(host)).await {
+        Ok(Ok(lookup)) => lookup,
+        Ok(Err(error)) if error.is_no_records_found() => return NameQuery::Missing,
+        Ok(Err(error)) => return NameQuery::Failed { reason: error.to_string() },
+        Err(_elapsed) => return NameQuery::Failed { reason: host_gate::TIMEOUT_REASON.to_string() },
+    };
+    let ttl = lookup.valid_until().saturating_duration_since(Instant::now());
+    let record_ttls = lookup
+        .as_lookup()
+        .answers()
+        .iter()
+        .filter(|record| record.data.ip_addr().is_some())
+        .map(|record| Duration::from_secs(u64::from(record.ttl)))
+        .collect();
+    let addrs = lookup.iter().map(|ip| SocketAddr::new(ip, port)).collect::<Vec<_>>();
+    if addrs.is_empty() { NameQuery::Missing } else { NameQuery::Answer { addrs, ttl, record_ttls } }
+}
+
+fn decide(host: &str, port: u16, query: NameQuery, fallback: Option<HostLookup>) -> LookupResult {
+    let candidate = format!("{host}:{port}");
+    match query {
+        NameQuery::Answer { addrs, ttl, record_ttls } => answer_result(&candidate, addrs, ttl, record_ttls),
+        NameQuery::Missing => match fallback {
+            Some(lookup) => host_result(lookup),
+            None => LookupResult::failed(candidate, host_gate::TIMEOUT_REASON),
+        },
+        NameQuery::Failed { reason } => LookupResult::failed(candidate, reason),
+    }
+}
+
+fn answer_result(candidate: &str, addrs: Vec<SocketAddr>, ttl: Duration, record_ttls: Vec<Duration>) -> LookupResult {
+    match first_viable_peer(addrs) {
+        Some(peer) => {
+            LookupResult::addresses(vec![(NON_SRV_PRIORITY, peer)]).with_ttl(ttl).with_record_ttls(record_ttls)
+        }
+        None => LookupResult::failed(candidate, "no viable address").with_ttl(ttl).with_record_ttls(record_ttls),
     }
 }
 
@@ -332,5 +430,61 @@ mod tests {
             SrvChoice { priority: 1, port: 3001, target: String::new() },
         ]);
         assert_eq!(records.iter().map(|r| r.target.as_str()).collect::<Vec<_>>(), vec!["a.example", "b.example"]);
+    }
+
+    #[test]
+    fn a_hickory_answer_keeps_its_ttl_and_skips_getaddrinfo() {
+        let addr = SocketAddr::from((Ipv4Addr::new(203, 0, 113, 5), 3001));
+        let ttl = std::time::Duration::from_secs(30);
+        let result = decide(
+            "relay.example",
+            3001,
+            NameQuery::Answer { addrs: vec![addr], ttl, record_ttls: vec![ttl] },
+            Some(HostLookup::Found(Peer::try_from(v4(9, 3001)).unwrap())),
+        );
+        assert_eq!(result.alternatives, vec![(NON_SRV_PRIORITY, Peer::try_from(addr).unwrap())]);
+        assert_eq!(result.ttl, Some(ttl));
+        assert_eq!(result.record_ttls, vec![ttl]);
+        assert!(result.failure.is_none());
+    }
+
+    #[test]
+    fn a_missing_name_uses_the_getaddrinfo_answer() {
+        let peer = Peer::try_from(v4(8, 3001)).unwrap();
+        let result = decide("missing.example", 3001, NameQuery::Missing, Some(HostLookup::Found(peer)));
+        assert_eq!(result.alternatives, vec![(NON_SRV_PRIORITY, peer)]);
+        assert_eq!(result.ttl, Some(HOST_LOOKUP_TTL));
+        assert!(result.record_ttls.is_empty());
+    }
+
+    #[test]
+    fn a_hickory_timeout_does_not_use_getaddrinfo() {
+        let result = decide(
+            "slow.example",
+            3001,
+            NameQuery::Failed { reason: host_gate::TIMEOUT_REASON.to_string() },
+            Some(HostLookup::Found(Peer::try_from(v4(8, 3001)).unwrap())),
+        );
+        assert!(result.alternatives.is_empty());
+        assert_eq!(result.failure.as_ref().unwrap().reason, host_gate::TIMEOUT_REASON);
+        assert!(result.ttl.is_none());
+    }
+
+    #[test]
+    fn a_server_failure_does_not_use_getaddrinfo() {
+        let result = decide(
+            "broken.example",
+            3001,
+            NameQuery::Failed { reason: "no connections available".to_string() },
+            Some(HostLookup::Found(Peer::try_from(v4(8, 3001)).unwrap())),
+        );
+        assert_eq!(result.failure.as_ref().unwrap().reason, "no connections available");
+        assert!(result.ttl.is_none());
+    }
+
+    #[tokio::test]
+    async fn rebuilding_reloads_the_system_resolver() {
+        let resolver = SystemResolver::from_system().expect("test hosts have a system DNS resolver");
+        assert!(resolver.rebuild().await);
     }
 }

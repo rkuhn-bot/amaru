@@ -643,6 +643,23 @@ async fn run(args: Args, meter: Meter, shutdown: ShutdownHandle) -> anyhow::Resu
     }
 
     let exit = shutdown.token();
+    let reload_flag = amaru::exit::install_reload_signal()?;
+    let reload_stop = exit.clone();
+    let reload_notify = running.resolver_reload_notify();
+    let reload_watch = tokio::spawn(async move {
+        loop {
+            if reload_stop.is_cancelled() {
+                break;
+            }
+            if reload_flag.swap(false, Ordering::SeqCst) {
+                reload_notify.signal().await;
+            }
+            tokio::select! {
+                _ = reload_stop.cancelled() => break,
+                _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+            }
+        }
+    });
     let submit_api = match start_submit_api(submit_api_address, running.mempool(), &exit).await {
         Ok(started) => started,
         Err(err) => {
@@ -654,6 +671,7 @@ async fn run(args: Args, meter: Meter, shutdown: ShutdownHandle) -> anyhow::Resu
             if let Some(handle) = metrics.as_ref() {
                 handle.abort();
             }
+            reload_watch.abort();
 
             let report = running.shutdown().await?;
             anyhow::ensure!(report.is_clean(), "node components failed during cleanup: {:?}", report.unexpected_exits);
@@ -681,6 +699,7 @@ async fn run(args: Args, meter: Meter, shutdown: ShutdownHandle) -> anyhow::Resu
     });
 
     exit.cancelled().await;
+    reload_watch.abort();
 
     let trace_buffer = running.trace_buffer().clone();
     note_node_shutdown(&shutdown_logged);
