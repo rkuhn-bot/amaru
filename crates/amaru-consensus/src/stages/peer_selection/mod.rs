@@ -1259,7 +1259,9 @@ impl PeerSelection {
     /// Resend or reset a `Disconnect` that is still outstanding.
     ///
     /// A send the budget cannot carry is left as it was, so it is not an attempt.
-    /// The reset is issued once; the entry stays until the id leaves the view.
+    /// A reset that finds the socket, or finds it already gone, is done. Any other
+    /// error leaves the entry so the next round tries again. The entry stays until
+    /// the id leaves the view.
     async fn follow_up_disconnects(&mut self, now: Instant, eff: &Effects<PeerSelectionMsg>, budget: &mut SendBudget) {
         let round = self.disconnect_round;
         let outstanding: Vec<ConnectionId> = self
@@ -1277,8 +1279,10 @@ impl PeerSelection {
                 if !budget.reserve() {
                     continue;
                 }
-                let _ = Network::new(eff).reset(conn_id).await;
-                if let Some(slot) = self.disconnect_sent.get_mut(&conn_id) {
+                let outcome = Network::new(eff).reset(conn_id).await;
+                if let Some(slot) = self.disconnect_sent.get_mut(&conn_id)
+                    && reset_settled(&outcome)
+                {
                     slot.reset_sent = true;
                 }
                 continue;
@@ -1693,6 +1697,14 @@ impl PeerSelection {
             candidates.extend(names.candidates);
         }
         candidates
+    }
+}
+
+/// A reset is finished when the socket was reset, or when it is already gone.
+fn reset_settled(outcome: &Result<(), impl std::fmt::Display>) -> bool {
+    match outcome {
+        Ok(()) => true,
+        Err(error) => error.to_string().contains("not found"),
     }
 }
 
