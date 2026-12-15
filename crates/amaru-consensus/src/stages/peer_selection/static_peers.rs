@@ -164,8 +164,6 @@ impl PeerSelection {
         eff.send(&self.manager, ManagerMessage::ForgetStatic(peer)).await;
         if matches!(outbound, Some(OutboundIntent::Dialing { .. })) {
             eff.send(&self.dialer, amaru_protocols::dialer::DialerMsg::Cancel(peer)).await;
-            eff.send(&self.manager, ManagerMessage::RemovePeer(peer)).await;
-            return;
         }
         if let Some(bearer) = inbound {
             eff.send(&self.manager, ManagerMessage::Disconnect(peer, bearer.id)).await;
