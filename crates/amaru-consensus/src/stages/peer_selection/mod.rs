@@ -1098,7 +1098,8 @@ impl PeerSelection {
                 self.hold_static_close(peer, now, eff).await;
             }
             self.inbound_peers.remove(&peer);
-            self.demoted_until.remove(&peer);
+            // The outbound may still be lowered. Dropping the hold would promote it.
+            self.forget_demotion(peer);
             // An outbound still uses the bound name. With only this inbound, the name has to be
             // free so a later round can dial.
             if !self.outbound_peers.contains_key(&peer) {
@@ -1130,7 +1131,8 @@ impl PeerSelection {
             }
             self.outbound_peers.remove(&peer);
             self.unbind_peer(&peer);
-            self.demoted_until.remove(&peer);
+            // The inbound may still be lowered. Dropping the hold would promote it.
+            self.forget_demotion(peer);
             debug!(
                 protocols::peer_selection::peer::DISCONNECTED,
                 peer,
@@ -1316,17 +1318,32 @@ impl PeerSelection {
     }
 
     fn drop_bearer(&mut self, peer: Peer, conn_id: ConnectionId) {
+        let mut dropped = false;
         if self.inbound_peers.get(&peer).is_some_and(|bearer| bearer.id == conn_id) {
             self.inbound_peers.remove(&peer);
-            self.demoted_until.remove(&peer);
+            dropped = true;
         }
         if let Some(OutboundIntent::Connected(bearer)) = self.outbound_peers.get(&peer)
             && bearer.id == conn_id
         {
             self.outbound_peers.remove(&peer);
             self.unbind_peer(&peer);
-            self.demoted_until.remove(&peer);
+            dropped = true;
         }
+        if dropped {
+            self.forget_demotion(peer);
+        }
+    }
+
+    /// Forget a demotion once neither direction is still stopping.
+    ///
+    /// One bearer can leave the view while the other is lowered. Clearing the
+    /// hold at that moment lets promotion send Diffusion again.
+    fn forget_demotion(&mut self, peer: Peer) {
+        if self.closing_bearer(peer) {
+            return;
+        }
+        self.demoted_until.remove(&peer);
     }
 
     fn adopt_inbound(&mut self, conn: &ViewConnection) {

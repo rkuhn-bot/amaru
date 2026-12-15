@@ -658,6 +658,55 @@ fn a_retired_duplex_inbound_is_not_promoted_again() {
 }
 
 #[test]
+fn a_retired_inbound_stays_lowered_when_the_outbound_leaves() {
+    let name = relay();
+    let old = TestPrep::peer("9.9.9.9:9");
+    let moved = TestPrep::peer("8.8.8.8:8");
+    let mut ids = ConnectionId::initial();
+    let inbound_id = ids.get_and_increment();
+    let outbound_id = ids.get_and_increment();
+    let mut prep = test_prep(&[]);
+    prep.extra_static.insert(name.clone());
+    prep.state.target_upstream_peers = 1;
+    far_deadlines(&mut prep.state);
+    prep.state.bound.insert(name.clone(), old);
+    let mut inbound = adopt(
+        &view_conn(old, inbound_id, ConnectionDirection::Inbound, MiniProtocolUse::Diffusion),
+        MiniProtocolUse::Diffusion,
+    );
+    inbound.local_use_sent_at = Some(sim_t0());
+    prep.state.inbound_peers.insert(old, inbound);
+    prep.state
+        .outbound_peers
+        .insert(old, connected(old, outbound_id, MiniProtocolUse::Diffusion, MiniProtocolUse::Diffusion));
+    prep.resolutions.insert(name.clone(), vec![(NON_SRV_PRIORITY, moved)]);
+    let mut record = cold_inbound(old, inbound_id, true);
+    record.local_use = MiniProtocolUse::Diffusion;
+    prep.established_connections.push(record);
+
+    let (mut running, _guards, _logs) = crate::stages::peer_selection::test_setup::setup_preload(
+        &prep,
+        [PeerSelectionMsg::Resolved(ResolvePeerCandidateResult {
+            candidate: name.clone(),
+            origin: crate::performance::PeerSource::Static,
+            peer: Some(moved),
+        })],
+    );
+    // The outbound is not in the view, so the next round drops it. The inbound is still stopping.
+    drive_until(&mut running, sim_t0() + super::TICK_INTERVAL + Duration::from_millis(1));
+
+    assert!(!manager_sends(&running).iter().any(|msg| matches!(
+        msg,
+        ManagerMessage::SetLocalUse { peer, local_use, .. }
+            if *peer == old && *local_use == MiniProtocolUse::Diffusion
+    )));
+    let state = ps_state(&running);
+    assert_eq!(state.inbound_peers.get(&old).expect("inbound kept").wanted, MiniProtocolUse::None);
+    assert!(state.demoted_until.contains_key(&old));
+    assert!(!state.outbound_peers.contains_key(&old));
+}
+
+#[test]
 fn a_banned_static_peer_is_not_dialed() {
     let peer = TestPrep::peer("10.0.0.1:1");
     let mut prep = test_prep(&["10.0.0.1:1"]);
