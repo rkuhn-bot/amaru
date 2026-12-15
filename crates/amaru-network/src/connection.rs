@@ -233,6 +233,13 @@ impl Drop for Inner {
         for task in self.tasks.get_mut().values() {
             task.abort();
         }
+        // A shutdown that was cancelled, or a connection accepted after shutdown
+        // took its snapshot, still has to abort. The write half sends a FIN when
+        // it is dropped without this.
+        for connection in self.connections.get_mut().connections.values() {
+            connection.cancel.cancel();
+            let _ = connection.abort();
+        }
     }
 }
 
@@ -301,11 +308,39 @@ impl TokioConnections {
             })
             .collect();
 
-        // Abort before the halves are dropped. The write half's destructor queues a FIN.
-        let open = std::mem::take(&mut self.inner.connections.lock().connections);
-        for connection in open.into_values() {
-            connection.cancel.cancel();
-            let _ = connection.abort();
+        // Stay in the map until linger is set. Dropping a connection whose abort failed
+        // queues a FIN, and the id is what a later shutdown uses to try again.
+        let ids: Vec<ConnectionId> = self.inner.connections.lock().connections.keys().copied().collect();
+        for id in ids {
+            let writer = {
+                let guard = self.inner.connections.lock();
+                let Some(connection) = guard.connections.get(&id) else { continue };
+                connection.cancel.cancel();
+                if connection.abort().is_ok() { None } else { Some(Arc::clone(&connection.writer)) }
+            };
+            let Some(writer) = writer else {
+                drop(self.inner.connections.lock().connections.remove(&id));
+                continue;
+            };
+            let held = writer.lock().await;
+            let linger_set = {
+                let guard = self.inner.connections.lock();
+                let Some(connection) = guard.connections.get(&id) else { continue };
+                if connection.aborted.load(Ordering::Acquire) {
+                    true
+                } else if let Some(half) = held.half.as_ref()
+                    && socket2::SockRef::from(half.as_ref()).set_linger(Some(Duration::ZERO)).is_err()
+                {
+                    false
+                } else {
+                    connection.aborted.store(true, Ordering::Release);
+                    true
+                }
+            };
+            if linger_set {
+                drop(held);
+                drop(self.inner.connections.lock().connections.remove(&id));
+            }
         }
         let mut incoming = self.inner.incoming_rx.lock().await;
         incoming.close();
@@ -368,7 +403,8 @@ impl ConnectionProvider for TokioConnections {
                                 Ok(connection) => connection,
                                 Err(error) => break Err(error),
                             };
-                            let Ok(_) = incoming_tx.send(PendingAccept { stream, peer_addr }).await else {
+                            let Ok(_) = incoming_tx.send(PendingAccept { stream: Some(stream), peer_addr }).await
+                            else {
                                 break Ok(());
                             };
                         };
@@ -412,9 +448,12 @@ impl ConnectionProvider for TokioConnections {
                         rx.recv().await
                     } => pending,
                 };
-                let PendingAccept { stream, peer_addr } = pending.ok_or_else(|| {
-                    std::io::Error::new(std::io::ErrorKind::BrokenPipe, "connection listener shut down")
-                })?;
+                let (stream, peer_addr) = pending
+                    .ok_or_else(|| {
+                        std::io::Error::new(std::io::ErrorKind::BrokenPipe, "connection listener shut down")
+                    })?
+                    .into_parts()
+                    .ok_or_else(|| std::io::Error::other("pending accept lost its socket"))?;
 
                 debug!(network::connection::ACCEPTED, peer_addr = peer_addr.to_string());
                 let peer = Peer::try_from(peer_addr)
@@ -584,11 +623,27 @@ impl ConnectionProvider for TokioConnections {
     }
 }
 
-/// Local sruct holding a pending accepted connection
-/// until it is picked up by and accept call and added to the list of connections.
+/// Local struct holding a pending accepted connection
+/// until it is picked up by an accept call and added to the list of connections.
 struct PendingAccept {
-    stream: TcpStream,
+    stream: Option<TcpStream>,
     peer_addr: SocketAddr,
+}
+
+impl PendingAccept {
+    fn into_parts(mut self) -> Option<(TcpStream, SocketAddr)> {
+        let stream = self.stream.take()?;
+        Some((stream, self.peer_addr))
+    }
+}
+
+impl Drop for PendingAccept {
+    fn drop(&mut self) {
+        // The handshake is already done. A plain drop closes with a FIN.
+        if let Some(stream) = self.stream.take() {
+            let _ = socket2::SockRef::from(&stream).set_linger(Some(Duration::ZERO));
+        }
+    }
 }
 
 /// Dial `addr`, binding to the listen port when that is enabled.
@@ -941,6 +996,80 @@ mod tests {
             Ok(n) => anyhow::bail!("peer read {n} bytes"),
             Err(err) => Err(err.into()),
         }
+    }
+
+    /// Shutdown must abort a socket the accept loop has taken and nobody has accepted yet.
+    /// Dropping that socket sends a FIN.
+    #[tokio::test]
+    async fn shutdown_resets_an_accepted_socket_still_in_the_queue() -> anyhow::Result<()> {
+        let connections = TokioConnections::new(1024);
+        let addr = connections.listen(SocketAddr::from(([127, 0, 0, 1], 0))).await?;
+        let mut clients = Vec::new();
+        for _ in 0..129 {
+            clients.push(TcpStream::connect(addr).await?);
+            tokio::task::yield_now().await;
+        }
+        timeout(Duration::from_secs(2), connections.shutdown()).await?;
+        for client in &mut clients {
+            let mut buf = [0u8; 8];
+            match timeout(Duration::from_secs(1), client.read(&mut buf)).await? {
+                Ok(0) => anyhow::bail!("peer saw a graceful end"),
+                Ok(n) => anyhow::bail!("peer read {n} bytes"),
+                Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => {}
+                Err(err) => return Err(err.into()),
+            }
+        }
+        Ok(())
+    }
+
+    /// A send holds the only way to set linger. Shutdown waits for that half and still aborts.
+    /// Dropping the connection on the failed try would send a FIN.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn shutdown_aborts_while_a_send_holds_the_write_half() -> anyhow::Result<()> {
+        let listener = listener_with_small_recv_window()?;
+        let addr = listener.local_addr()?;
+        let (peer_tx, peer_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await?;
+            peer_tx.send(stream).map_err(|_| std::io::Error::other("test dropped the peer"))?;
+            std::future::pending::<std::io::Result<()>>().await
+        });
+
+        let connections = TokioConnections::new(1024);
+        let id = connections.connect(Peer::try_from(addr)?, Duration::from_secs(1)).await?;
+        let mut peer = timeout(Duration::from_secs(1), peer_rx).await?.map_err(|_| anyhow::anyhow!("peer vanished"))?;
+        connections.inner.connections.lock().get(&id).expect("connected").discard_duplicate();
+        let sending = connections.clone();
+        let payload: NonEmptyBytes = Bytes::from(vec![0u8; 1024 * 1024]).try_into().expect("non-empty");
+        let send = tokio::spawn(async move { sending.send(id, payload).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!send.is_finished(), "send should block once the peer stops reading");
+
+        timeout(Duration::from_secs(2), connections.shutdown()).await?;
+        assert!(connections.local_addr(id).await.is_err(), "shutdown drops the id once linger is set");
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut got = 0usize;
+        timeout(Duration::from_secs(1), async {
+            loop {
+                match peer.read(&mut buf).await {
+                    Ok(0) => anyhow::bail!("peer saw a graceful end after {got} bytes"),
+                    Ok(n) => {
+                        got += n;
+                        if got > 64 * 1024 {
+                            anyhow::bail!("peer read {got} bytes without a reset");
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => return Ok(()),
+                    Err(err) => return Err(err.into()),
+                }
+            }
+        })
+        .await??;
+        send.abort();
+        let _ = send.await;
+        server.abort();
+        Ok(())
     }
 
     /// Linger could not be set while a send holds the write half. The id stays, and a later
