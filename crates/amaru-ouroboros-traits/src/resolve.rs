@@ -30,12 +30,18 @@ pub const NON_SRV_PRIORITY: u16 = 0;
 ///
 /// Each item is `(priority, address)`. The vector is ordered with lower
 /// priority first, so a caller that dials one address uses the first item.
-/// [`PeerCandidate::Socket`] yields [`NON_SRV_PRIORITY`] and that socket,
-/// with no lookup.
-///
 /// An empty vector means there is no dialable address. A lookup failure and
 /// an answer with no usable address are not distinguished, and the reason
 /// is not part of the result.
+///
+/// - [`PeerCandidate::Socket`] yields [`NON_SRV_PRIORITY`] and that socket, with no lookup.
+/// - [`PeerCandidate::Host`] is an A/AAAA lookup of the hostname at the candidate's port.
+///   Each address uses [`NON_SRV_PRIORITY`].
+/// - [`PeerCandidate::Srv`] is a CIP-0155 SRV lookup. The query is
+///   `_cardano._tcp.<name>`, unless `name` already begins with that prefix
+///   compared case-insensitively, in which case the name is queried as written.
+///   Usable records are ordered by RFC 2782 priority (lower first), without
+///   weighted sampling. Each item uses the record's priority and port.
 pub trait Resolver: Send + Sync + 'static {
     fn resolve(&self, candidate: &PeerCandidate) -> BoxFuture<'static, Vec<(u16, Peer)>>;
 }
