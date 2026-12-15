@@ -1464,6 +1464,48 @@ fn an_added_peer_does_not_take_an_address_another_dial_has_queued() {
 }
 
 #[test]
+fn a_forgotten_static_peer_does_not_block_the_next() {
+    let forgotten = TestPrep::peer("1.1.1.1:1");
+    let later = TestPrep::peer("9.9.9.9:9");
+    let mut prep = test_prep(&["1.1.1.1:1", "9.9.9.9:9"]);
+    prep.state.target_upstream_peers = 0;
+    far_deadlines(&mut prep.state);
+    prep.state.forgotten.insert(forgotten);
+
+    let (running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Initialize);
+
+    assert_eq!(dialer_sends(&running), vec![socket_dial(later)]);
+    assert!(ps_state(&running).dial_holdoff.contains_key(&PeerCandidate::from(forgotten)));
+}
+
+#[test]
+fn a_lost_dial_keeps_a_queued_address_until_the_dialer_answers() {
+    let head = TestPrep::peer("4.4.4.4:4");
+    let busy = TestPrep::peer("8.8.8.8:8");
+    let later = TestPrep::peer("9.9.9.9:9");
+    let mut prep = test_prep(&["8.8.8.8:8", "9.9.9.9:9"]);
+    prep.state.target_upstream_peers = 0;
+    prep.state.connection_timeout = Duration::ZERO;
+    far_deadlines(&mut prep.state);
+    let since = amaru_pure_stage::Instant::at_offset(Duration::from_secs(2), start_in_era().relative_time);
+    let id = amaru_protocols::dialer::DialId::new(3);
+    prep.state
+        .outbound_peers
+        .insert(head, OutboundIntent::Dialing { id, conn: None, since, candidate: PeerCandidate::from(head) });
+    prep.state.dial_addresses.insert(id, BTreeSet::from([head, busy]));
+
+    let (running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Tick);
+
+    assert!(dialer_sends(&running).iter().any(|msg| matches!(msg, DialerMsg::Cancel(peer) if *peer == head)));
+    assert_eq!(
+        dialer_sends(&running).into_iter().filter(|msg| matches!(msg, DialerMsg::Dial { .. })).collect::<Vec<_>>(),
+        vec![socket_dial(later)]
+    );
+    assert!(ps_state(&running).dial_addresses.get(&id).is_some_and(|addrs| addrs.contains(&busy)));
+    assert!(!ps_state(&running).outbound_peers.contains_key(&busy));
+}
+
+#[test]
 fn a_dial_with_several_addresses_is_not_cancelled_at_the_first_timeout() {
     let peer = TestPrep::peer("9.9.9.9:9");
     let mut prep = test_prep(&[]);
