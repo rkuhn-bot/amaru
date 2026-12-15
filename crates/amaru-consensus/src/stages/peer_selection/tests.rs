@@ -1506,6 +1506,31 @@ fn a_lost_dial_keeps_a_queued_address_until_the_dialer_answers() {
 }
 
 #[test]
+fn a_lost_dial_keeps_its_address_through_the_holdoff_wake() {
+    let head = TestPrep::peer("4.4.4.4:4");
+    let busy = TestPrep::peer("8.8.8.8:8");
+    let later = TestPrep::peer("9.9.9.9:9");
+    let mut prep = test_prep(&["8.8.8.8:8", "9.9.9.9:9"]);
+    prep.state.target_upstream_peers = 0;
+    far_deadlines(&mut prep.state);
+    let since = amaru_pure_stage::Instant::at_offset(Duration::ZERO, start_in_era().relative_time);
+    let id = amaru_protocols::dialer::DialId::new(3);
+    prep.state
+        .outbound_peers
+        .insert(head, OutboundIntent::Dialing { id, conn: None, since, candidate: PeerCandidate::from(head) });
+    prep.state.dial_addresses.insert(id, BTreeSet::from([head, busy]));
+
+    let (mut running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Tick);
+    drive_until(&mut running, sim_t0() + DIAL_HOLDOFF);
+
+    let dials: Vec<_> =
+        dialer_sends(&running).into_iter().filter(|msg| matches!(msg, DialerMsg::Dial { .. })).collect();
+    assert_eq!(dials, vec![socket_dial(later)]);
+    assert!(ps_state(&running).dial_addresses.get(&id).is_some_and(|addrs| addrs.contains(&busy)));
+    assert!(!ps_state(&running).outbound_peers.contains_key(&busy));
+}
+
+#[test]
 fn a_dial_with_several_addresses_is_not_cancelled_at_the_first_timeout() {
     let peer = TestPrep::peer("9.9.9.9:9");
     let mut prep = test_prep(&[]);
