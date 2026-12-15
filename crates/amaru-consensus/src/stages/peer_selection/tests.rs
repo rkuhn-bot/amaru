@@ -1919,10 +1919,9 @@ fn a_demoted_diffusion_bearer_stays_until_local_use_is_none() {
     record.direction = ConnectionDirection::Outbound;
     record.local_use = MiniProtocolUse::Diffusion;
     prep.established_connections.push(record);
-    let mut bearer = DesiredBearer::adopt(
+    let mut bearer = adopt(
         &view_conn(peer, conn_id, ConnectionDirection::Outbound, MiniProtocolUse::Diffusion),
         MiniProtocolUse::None,
-        PeerCandidate::Socket(peer),
     );
     bearer.remote_was_hot = true;
     bearer.local_use_sent_at = Some(sim_t0());
