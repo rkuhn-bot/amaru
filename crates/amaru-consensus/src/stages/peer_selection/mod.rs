@@ -1048,7 +1048,8 @@ impl PeerSelection {
                     if !self.inbound_peers.contains_key(&peer) {
                         self.unbind_peer(&peer);
                     }
-                    self.demoted_until.remove(&peer);
+                    // The inbound may still be lowered. The hold is what stops promotion.
+                    self.forget_demotion(peer);
                     let names = self.related_candidates(peer, eff).await;
                     self.hold_dial_many(
                         peer,
@@ -1069,7 +1070,8 @@ impl PeerSelection {
                     }
                     self.outbound_peers.remove(&peer);
                     self.unbind_peer(&peer);
-                    self.demoted_until.remove(&peer);
+                    // The inbound may still be lowered. The hold is what stops promotion.
+                    self.forget_demotion(peer);
                     debug!(
                         protocols::peer_selection::peer::DISCONNECTED,
                         peer,
