@@ -1171,10 +1171,12 @@ impl PeerSelection {
 
         for conn in &view.connections {
             let peer = conn.peer;
+            // A Disconnect that has not removed the connection is owned by the retry.
+            // Adopting it again would raise a bearer this close is still trying to drop.
+            if self.disconnect_sent.contains_key(&conn.conn_id) {
+                continue;
+            }
             if self.cooldowns.is_cooling(&peer) {
-                if self.disconnect_sent.contains_key(&conn.conn_id) {
-                    continue;
-                }
                 let manager = self.manager.clone();
                 if budget.send(eff, &manager, ManagerMessage::Disconnect(peer, conn.conn_id)).await {
                     self.note_disconnect(conn.conn_id, peer, now);
@@ -1484,8 +1486,13 @@ impl PeerSelection {
         if !close {
             return;
         }
+        // The retry resends this close, and resets it, while the connection stays in the view.
+        if self.disconnect_sent.contains_key(&conn_id) {
+            return;
+        }
         let manager = self.manager.clone();
         if budget.send(eff, &manager, ManagerMessage::Disconnect(peer, conn_id)).await {
+            self.note_disconnect(conn_id, peer, now);
             self.drop_bearer(peer, conn_id);
         }
     }
