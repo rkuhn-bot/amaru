@@ -19,8 +19,8 @@
 //! manager as [`ManagerMessage::Dialed`]. A wanted failure is written once. A cancelled
 //! success closes the socket and writes nothing.
 //!
-//! At most [`DEFAULT_PARALLEL_CONNECTION`] attempts run at once. The manager's `AddPeer`
-//! path still sends [`DialerMsg::Connect`] and receives [`ManagerMessage::ConnectionResult`].
+//! At most [`DEFAULT_PARALLEL_CONNECTION`] attempts run at once. A connect that runs longer
+//! than [`DEFAULT_CONNECTION_TIMEOUT`] fails.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -41,6 +41,9 @@ use crate::{
 /// Maximum number of concurrent outbound connection attempts.
 pub const DEFAULT_PARALLEL_CONNECTION: usize = 10;
 
+/// How long one outbound TCP connect may run before it fails.
+pub const DEFAULT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(2);
+
 /// Messages handled by the dialer stage.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum DialerMsg {
@@ -49,28 +52,14 @@ pub enum DialerMsg {
     Dial(Peer),
     /// Drop a queued dial, or mark a running connect cancelled.
     Cancel(Peer),
-    /// Manager `AddPeer` path. `attempt` is that dial's id.
-    ///
-    /// The connect error has no [`ConnectionId`], and two attempts to the same peer can
-    /// finish out of order. The result is [`ManagerMessage::ConnectionResult`].
-    Connect { peer: Peer, attempt: u64 },
     /// A worker finished a connection attempt and is idle again.
-    ///
-    /// `attempt` is `Some` for [`Self::Connect`] and `None` for [`Self::Dial`].
-    WorkerDone {
-        peer: Peer,
-        attempt: Option<u64>,
-        result: Result<ConnectionId, ConnectError>,
-        worker: StageRef<DialJob>,
-    },
+    WorkerDone { peer: Peer, result: Result<ConnectionId, ConnectError>, worker: StageRef<DialJob> },
 }
 
-/// One outbound connect, either a selection dial or a manager attempt.
+/// One outbound connect.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DialJob {
     peer: Peer,
-    /// `Some` reports [`ManagerMessage::ConnectionResult`]. `None` is a selection dial.
-    attempt: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -93,7 +82,7 @@ pub struct Dialer {
     idle: Vec<StageRef<DialJob>>,
     deferred: VecDeque<DialJob>,
     workers_created: usize,
-    /// Selection dials. A manager [`DialerMsg::Connect`] does not enter this map.
+    /// One dial per peer.
     dials: BTreeMap<Peer, PeerDial>,
 }
 
@@ -124,7 +113,7 @@ impl Dialer {
             None => {
                 info!(protocols::manager::peer::CONNECT, peer);
                 self.dials.insert(peer, PeerDial { phase: DialPhase::Queued, wanted: true });
-                self.deferred.push_back(DialJob { peer, attempt: None });
+                self.deferred.push_back(DialJob { peer });
             }
         }
     }
@@ -132,7 +121,7 @@ impl Dialer {
     fn on_cancel(&mut self, peer: Peer) {
         let Some(phase) = self.dials.get(&peer).map(|dial| dial.phase) else { return };
         if phase == DialPhase::Queued {
-            self.deferred.retain(|job| !(job.peer == peer && job.attempt.is_none()));
+            self.deferred.retain(|job| job.peer != peer);
             self.dials.remove(&peer);
             return;
         }
@@ -144,17 +133,12 @@ impl Dialer {
     async fn on_worker_done(
         &mut self,
         peer: Peer,
-        attempt: Option<u64>,
         result: Result<ConnectionId, ConnectError>,
         worker: StageRef<DialJob>,
         eff: &Effects<DialerMsg>,
     ) {
         self.idle.push(worker);
-        let Some(attempt) = attempt else {
-            self.finish_selection(peer, result, eff).await;
-            return;
-        };
-        eff.send(&self.manager, ManagerMessage::ConnectionResult { peer, attempt, result }).await;
+        self.finish_selection(peer, result, eff).await;
     }
 
     async fn finish_selection(
@@ -183,12 +167,10 @@ impl Dialer {
     }
 
     async fn start(&mut self, job: DialJob, eff: &Effects<DialerMsg>) {
-        if job.attempt.is_none() && !self.dials.get(&job.peer).is_some_and(|dial| dial.wanted) {
+        if !self.dials.get(&job.peer).is_some_and(|dial| dial.wanted) {
             return;
         }
-        if job.attempt.is_none()
-            && let Some(dial) = self.dials.get_mut(&job.peer)
-        {
+        if let Some(dial) = self.dials.get_mut(&job.peer) {
             dial.phase = DialPhase::Connecting;
         }
         if let Some(worker) = self.idle.pop() {
@@ -217,11 +199,8 @@ pub async fn stage(mut state: Dialer, msg: DialerMsg, eff: Effects<DialerMsg>) -
     match msg {
         DialerMsg::Dial(peer) => state.on_dial(peer),
         DialerMsg::Cancel(peer) => state.on_cancel(peer),
-        DialerMsg::Connect { peer, attempt } => {
-            state.deferred.push_back(DialJob { peer, attempt: Some(attempt) });
-        }
-        DialerMsg::WorkerDone { peer, attempt, result, worker } => {
-            state.on_worker_done(peer, attempt, result, worker, &eff).await;
+        DialerMsg::WorkerDone { peer, result, worker } => {
+            state.on_worker_done(peer, result, worker, &eff).await;
         }
     }
     state.pump(&eff).await;
@@ -252,9 +231,9 @@ impl Worker {
 }
 
 async fn worker_stage(state: Worker, job: DialJob, eff: Effects<DialJob>) -> Worker {
-    let DialJob { peer, attempt } = job;
+    let DialJob { peer } = job;
     let result = Network::new(&eff).connect(peer, state.connection_timeout).await;
-    eff.send(&state.connector, DialerMsg::WorkerDone { peer, attempt, result, worker: eff.me() }).await;
+    eff.send(&state.connector, DialerMsg::WorkerDone { peer, result, worker: eff.me() }).await;
     state
 }
 
@@ -315,8 +294,8 @@ mod tests {
 
         let peers: Vec<_> = (0..DEFAULT_PARALLEL_CONNECTION + 1).map(|i| Peer::for_test(3000 + i as u16)).collect();
 
-        for (i, &peer) in peers.iter().enumerate() {
-            running.enqueue_msg(&connector, [DialerMsg::Connect { peer, attempt: i as u64 }]);
+        for &peer in &peers {
+            running.enqueue_msg(&connector, [DialerMsg::Dial(peer)]);
         }
 
         let mut workers = Vec::new();
@@ -361,29 +340,6 @@ mod tests {
     }
 
     #[test]
-    fn forwards_connection_result_to_manager() {
-        let timeout = Duration::from_secs(10);
-        let (network, connector, mut rx) = setup_connector(timeout);
-        let rt = tokio::runtime::Runtime::new().unwrap();
-        let mut running = network.run(rt.handle());
-
-        let conn_id = ConnectionId::initial();
-        running.override_external_effect::<ConnectEffect>(usize::MAX, move |_| OverrideResult::handled(Ok(conn_id)));
-
-        let peer = Peer::for_test(4000);
-        running.enqueue_msg(&connector, [DialerMsg::Connect { peer, attempt: 4 }]);
-        running.run(Run::skip_and_resolve()).assert_idle();
-
-        let msgs: Vec<_> = rx.drain().collect();
-        assert_eq!(msgs, vec![ManagerMessage::ConnectionResult { peer, attempt: 4, result: Ok(conn_id) }]);
-
-        let state = running.get_state(&connector).unwrap();
-        assert_eq!(state.idle.len(), 1);
-        assert!(state.deferred.is_empty());
-        assert_eq!(state.workers_created, 1);
-    }
-
-    #[test]
     fn a_successful_connect_is_handed_over() {
         let timeout = Duration::from_secs(10);
         let (mut network, dialer, mut rx) = setup_connector(timeout);
@@ -401,6 +357,8 @@ mod tests {
         assert!(recorder.connect_failures().is_empty());
         let state = running.get_state(&dialer).expect("dialer idle");
         assert!(state.dials.is_empty());
+        assert_eq!(state.idle.len(), 1);
+        assert!(state.deferred.is_empty());
     }
 
     #[test]

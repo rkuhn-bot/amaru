@@ -80,7 +80,8 @@ const LOCAL_USE_MIN_INTERVAL: Duration = Duration::from_secs(30);
 pub(crate) const REMOTE_COLD_DWELL: Duration = Duration::from_secs(30);
 /// A dial with no outcome after the connect timeout plus this grace is treated as lost.
 const DIAL_LOST_GRACE: Duration = Duration::from_secs(8);
-/// Matches [`amaru_protocols::manager::ManagerConfig`]'s default connect timeout.
+/// Lost-dial deadline before [`DIAL_LOST_GRACE`]. Same length as
+/// [`amaru_protocols::dialer::DEFAULT_CONNECTION_TIMEOUT`].
 const DEFAULT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(2);
 
 fn churn_interval(seed: [u8; 32]) -> Duration {
