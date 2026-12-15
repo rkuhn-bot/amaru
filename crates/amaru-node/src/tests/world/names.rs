@@ -31,8 +31,8 @@ use super::{
 const DIALER_PORT: u16 = 9400;
 const LISTENER_PORT: u16 = 9401;
 const SECOND: u64 = 1_000_000_000;
-/// Same delay the peer-selection stage uses after a lookup with no address.
-const RESOLUTION_BACKOFF: u64 = 30 * SECOND;
+/// A failed static lookup is checked again after one minute.
+const RESOLUTION_BACKOFF: u64 = 60 * SECOND;
 
 #[test]
 fn a_hostname_resolves_and_connects() {
