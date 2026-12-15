@@ -43,13 +43,33 @@ use tokio::{
 };
 use tokio_util::sync::CancellationToken;
 
+/// The write half of a connection.
+///
+/// Once abort has set `SO_LINGER` 0, dropping this half must not call `shutdown(Write)`.
+/// That shutdown queues a FIN and ignores the linger option. `forget` leaves the abort
+/// to the last close of the socket, including when the task that meant to do it is cancelled.
+struct WriteHalf {
+    half: Option<OwnedWriteHalf>,
+    aborted: Arc<AtomicBool>,
+}
+
+impl Drop for WriteHalf {
+    fn drop(&mut self) {
+        if self.aborted.load(Ordering::Acquire)
+            && let Some(half) = self.half.take()
+        {
+            half.forget();
+        }
+    }
+}
+
 pub struct Connection {
     peer_addr: SocketAddr,
     /// `getsockname` after the handshake. The IP is concrete. The port is the listen port
     /// when outbound sockets bind to it, and an ephemeral source port otherwise.
     local_addr: SocketAddr,
     reader: Arc<AsyncMutex<(OwnedReadHalf, BytesMut)>>,
-    writer: Arc<AsyncMutex<Option<OwnedWriteHalf>>>,
+    writer: Arc<AsyncMutex<WriteHalf>>,
     /// Cumulative application bytes written via [`ConnectionProvider::send`].
     /// Mutated only while holding the connections map lock.
     bytes_sent: u64,
@@ -61,7 +81,8 @@ pub struct Connection {
     /// last close of the socket aborts instead of sending a FIN.
     linger: Mutex<Option<socket2::Socket>>,
     /// Set once `SO_LINGER` 0 has been applied. A second abort is then a no-op.
-    aborted: AtomicBool,
+    /// Shared with the write half, so a drop of that half after this task is gone still forgets it.
+    aborted: Arc<AtomicBool>,
     /// Tripped by close and reset. In-flight send and recv select on it and drop their socket lock.
     cancel: CancellationToken,
 }
@@ -77,37 +98,55 @@ impl Connection {
         let local_addr = tcp_stream.local_addr()?;
         let linger = socket2::SockRef::from(&tcp_stream).try_clone().ok();
         let (reader, writer) = tcp_stream.into_split();
+        let aborted = Arc::new(AtomicBool::new(false));
         Ok(Self {
             peer_addr,
             local_addr,
             reader: Arc::new(AsyncMutex::new((reader, BytesMut::with_capacity(read_buf_size)))),
-            writer: Arc::new(AsyncMutex::new(Some(writer))),
+            writer: Arc::new(AsyncMutex::new(WriteHalf { half: Some(writer), aborted: Arc::clone(&aborted) })),
             bytes_sent: 0,
             bytes_recv: 0,
             linger: Mutex::new(linger),
-            aborted: AtomicBool::new(false),
+            aborted,
             cancel: CancellationToken::new(),
         })
     }
 
     /// Discard unsent bytes. The last close of this socket then aborts the connection.
     ///
-    /// A second call is success: the option is already set. A socket that could not be
-    /// duplicated has nothing to set it on, so that call fails and the id stays put.
+    /// A second call is success: the option is already set. When the duplicate is missing
+    /// or busy, this fails and the caller keeps the id. `SO_LINGER` is not set, so dropping
+    /// the socket then would send a FIN.
     fn abort(&self) -> std::io::Result<()> {
-        let Some(sock) = self.linger.lock().take() else {
-            return if self.aborted.load(Ordering::Acquire) {
-                Ok(())
-            } else {
-                Err(std::io::Error::other("could not duplicate the socket to abort"))
-            };
-        };
-        if let Err(err) = sock.set_linger(Some(Duration::ZERO)) {
-            *self.linger.lock() = Some(sock);
-            return Err(err);
+        if self.aborted.load(Ordering::Acquire) {
+            return Ok(());
         }
+        if let Some(sock) = self.linger.lock().take() {
+            if let Err(err) = sock.set_linger(Some(Duration::ZERO)) {
+                *self.linger.lock() = Some(sock);
+                return Err(err);
+            }
+            self.aborted.store(true, Ordering::Release);
+            return Ok(());
+        }
+        // No duplicate. The option can still be set on the write half when this task can take it.
+        let Ok(guard) = self.writer.try_lock() else {
+            return Err(std::io::Error::other("could not duplicate the socket to abort"));
+        };
+        let Some(half) = guard.half.as_ref() else {
+            self.aborted.store(true, Ordering::Release);
+            return Ok(());
+        };
+        socket2::SockRef::from(half.as_ref()).set_linger(Some(Duration::ZERO))?;
         self.aborted.store(true, Ordering::Release);
         Ok(())
+    }
+
+    /// Drop the duplicate this connection would use to set linger. Tests use this to force the
+    /// path that has to borrow the write half instead.
+    #[cfg(test)]
+    fn discard_duplicate(&self) {
+        drop(self.linger.lock().take());
     }
 
     pub fn peer_addr(&self) -> SocketAddr {
@@ -262,7 +301,12 @@ impl TokioConnections {
             })
             .collect();
 
-        self.inner.connections.lock().connections.clear();
+        // Abort before the halves are dropped. The write half's destructor queues a FIN.
+        let open = std::mem::take(&mut self.inner.connections.lock().connections);
+        for connection in open.into_values() {
+            connection.cancel.cancel();
+            let _ = connection.abort();
+        }
         let mut incoming = self.inner.incoming_rx.lock().await;
         incoming.close();
         while let Some(pending) = incoming.recv().await {
@@ -408,7 +452,7 @@ impl ConnectionProvider for TokioConnections {
                     _ = cancel.cancelled() => Err(connection_closed()),
                     result = tokio::time::timeout(Duration::from_secs(100), async {
                         let mut guard = writer.lock().await;
-                        let Some(half) = guard.as_mut() else {
+                        let Some(half) = guard.half.as_mut() else {
                             return Err(connection_closed());
                         };
                         half.write_all(&data).await?;
@@ -482,13 +526,15 @@ impl ConnectionProvider for TokioConnections {
                 // Stay in the map until in-flight send and recv drop the socket. `reset` looks
                 // the id up there. Linger is set before that wait, so a FIN is not queued if
                 // `reset` removes the id and this task is the last to drop the halves.
-                let (writer, reader, cancel, aborted) = {
+                let (writer, reader, cancel) = {
                     let guard = resource.connections.lock();
                     let connection = guard
                         .get(&conn)
                         .ok_or_else(|| std::io::Error::other(format!("connection {conn} not found for close")))?;
-                    let aborted = connection.abort();
-                    (Arc::clone(&connection.writer), Arc::clone(&connection.reader), connection.cancel.clone(), aborted)
+                    // Linger could not be set. Leave the id so a later close can try again.
+                    // Removing it here would close the socket with a FIN.
+                    connection.abort()?;
+                    (Arc::clone(&connection.writer), Arc::clone(&connection.reader), connection.cancel.clone())
                 };
                 #[cfg(test)]
                 {
@@ -510,7 +556,7 @@ impl ConnectionProvider for TokioConnections {
                 // that close aborts.
                 release_socket(&writer, &reader).await;
                 resource.connections.lock().remove(&conn);
-                aborted
+                Ok(())
             }
             .instrument(debug_span!(network::connection::CLOSE,).into()),
         )
@@ -520,18 +566,21 @@ impl ConnectionProvider for TokioConnections {
         let resource = self.inner.clone();
         Box::pin(
             async move {
-                let (connection, aborted) = {
+                let connection = {
                     let mut guard = resource.connections.lock();
                     let connection = guard
                         .remove(&conn)
                         .ok_or_else(|| std::io::Error::other(format!("connection {conn} not found for reset")))?;
-                    let aborted = connection.abort();
-                    (connection, aborted)
+                    if let Err(err) = connection.abort() {
+                        guard.insert(conn, connection);
+                        return Err(err);
+                    }
+                    connection
                 };
                 connection.cancel.cancel();
                 release_socket(&connection.writer, &connection.reader).await;
                 drop(connection);
-                aborted
+                Ok(())
             }
             .instrument(debug_span!(network::connection::CLOSE,).into()),
         )
@@ -618,10 +667,10 @@ struct ClosePark {
 ///
 /// `OwnedWriteHalf`'s destructor sends a FIN, and that path ignores `SO_LINGER`.
 /// Forgetting the half leaves the abort to the last close of the socket.
-async fn release_socket(writer: &AsyncMutex<Option<OwnedWriteHalf>>, reader: &AsyncMutex<(OwnedReadHalf, BytesMut)>) {
+async fn release_socket(writer: &AsyncMutex<WriteHalf>, reader: &AsyncMutex<(OwnedReadHalf, BytesMut)>) {
     {
         let mut guard = writer.lock().await;
-        if let Some(half) = guard.take() {
+        if let Some(half) = guard.half.take() {
             half.forget();
         }
     }
@@ -876,6 +925,129 @@ mod tests {
     #[tokio::test]
     async fn close_aborts_an_idle_connection() -> anyhow::Result<()> {
         idle_peer_sees_reset(true).await
+    }
+
+    /// Shutdown drops every connection. That drop must abort, or the peer sees a FIN.
+    #[tokio::test]
+    async fn shutdown_aborts_an_idle_connection() -> anyhow::Result<()> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let addr = listener.local_addr()?;
+        let (peer_tx, peer_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await?;
+            peer_tx.send(()).map_err(|_| std::io::Error::other("test dropped the peer"))?;
+            let mut buf = [0u8; 32];
+            stream.read(&mut buf).await
+        });
+        let connections = TokioConnections::new(1024);
+        let id = connections.connect(Peer::try_from(addr)?, Duration::from_secs(1)).await?;
+        timeout(Duration::from_secs(1), peer_rx).await??;
+        let _ = id;
+        timeout(Duration::from_secs(1), connections.shutdown()).await?;
+        let read = timeout(Duration::from_secs(1), server).await?.map_err(|err| anyhow::anyhow!("{err}"))?;
+        match read {
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => Ok(()),
+            Ok(0) => anyhow::bail!("peer saw a graceful end"),
+            Ok(n) => anyhow::bail!("peer read {n} bytes"),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// Linger could not be set while a send holds the write half. The id stays, and a later
+    /// close still aborts. Dropping the socket on the failed close would send a FIN.
+    #[cfg(not(windows))]
+    #[tokio::test]
+    async fn close_keeps_the_id_when_linger_cannot_be_set() -> anyhow::Result<()> {
+        let listener = listener_with_small_recv_window()?;
+        let addr = listener.local_addr()?;
+        let (peer_tx, peer_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await?;
+            peer_tx.send(stream).map_err(|_| std::io::Error::other("test dropped the peer"))?;
+            std::future::pending::<std::io::Result<()>>().await
+        });
+
+        let connections = TokioConnections::new(1024);
+        let id = connections.connect(Peer::try_from(addr)?, Duration::from_secs(1)).await?;
+        let mut peer = timeout(Duration::from_secs(1), peer_rx).await?.map_err(|_| anyhow::anyhow!("peer vanished"))?;
+        connections.inner.connections.lock().get(&id).expect("connected").discard_duplicate();
+        let sending = connections.clone();
+        let payload: NonEmptyBytes = Bytes::from(vec![0u8; 1024 * 1024]).try_into().expect("non-empty");
+        let send = tokio::spawn(async move { sending.send(id, payload).await });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!send.is_finished(), "send should block once the peer stops reading");
+
+        let failed = timeout(Duration::from_secs(1), connections.close(id)).await?;
+        assert!(failed.is_err(), "close cannot abort while the write half is busy and no duplicate is left");
+        assert!(connections.local_addr(id).await.is_ok(), "the id stays until linger is set");
+
+        send.abort();
+        let _ = send.await;
+        timeout(Duration::from_secs(1), connections.close(id)).await??;
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut got = 0usize;
+        timeout(Duration::from_secs(1), async {
+            loop {
+                match peer.read(&mut buf).await {
+                    Ok(0) => anyhow::bail!("peer saw a graceful end after {got} bytes"),
+                    Ok(n) => {
+                        got += n;
+                        if got > 64 * 1024 {
+                            anyhow::bail!("peer read {got} bytes without a reset");
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => return Ok(()),
+                    Err(err) => return Err(err.into()),
+                }
+            }
+        })
+        .await??;
+        server.abort();
+        Ok(())
+    }
+
+    /// `reset` waits for the write half, then forgets it. Dropping that wait while the half
+    /// is still held must abort too. The half's destructor would otherwise queue a FIN.
+    #[tokio::test]
+    async fn reset_dropped_while_the_write_half_is_held_still_aborts() -> anyhow::Result<()> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let addr = listener.local_addr()?;
+        let (peer_tx, peer_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await?;
+            peer_tx.send(()).map_err(|_| std::io::Error::other("test dropped the peer"))?;
+            let mut buf = [0u8; 32];
+            stream.read(&mut buf).await
+        });
+
+        let connections = TokioConnections::new(1024);
+        let id = connections.connect(Peer::try_from(addr)?, Duration::from_secs(1)).await?;
+        timeout(Duration::from_secs(1), peer_rx).await??;
+        let writer = connections.inner.connections.lock().get(&id).expect("connected").writer.clone();
+        let (held_tx, held_rx) = tokio::sync::oneshot::channel();
+        let holder = tokio::spawn(async move {
+            let _guard = writer.lock().await;
+            held_tx.send(()).ok();
+            std::future::pending::<()>().await;
+        });
+        timeout(Duration::from_secs(1), held_rx).await?.map_err(|_| anyhow::anyhow!("lock was not taken"))?;
+
+        let resetting = connections.clone();
+        let reset = tokio::spawn(async move { resetting.reset(id).await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!reset.is_finished(), "reset waits while the write half is held");
+        reset.abort();
+        let _ = reset.await;
+        holder.abort();
+        let _ = holder.await;
+
+        let read = timeout(Duration::from_secs(1), server).await?.map_err(|err| anyhow::anyhow!("{err}"))?;
+        match read {
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => Ok(()),
+            Ok(0) => anyhow::bail!("peer saw a graceful end"),
+            Ok(n) => anyhow::bail!("peer read {n} bytes"),
+            Err(err) => Err(err.into()),
+        }
     }
 
     #[tokio::test]
