@@ -141,11 +141,17 @@ impl SendBudget {
         true
     }
 
-    async fn send_dial(&mut self, eff: &Effects<PeerSelectionMsg>, dialer: &StageRef<DialerMsg>, peer: Peer) -> bool {
+    async fn send_dial(
+        &mut self,
+        eff: &Effects<PeerSelectionMsg>,
+        dialer: &StageRef<DialerMsg>,
+        id: amaru_protocols::dialer::DialId,
+        peer: Peer,
+    ) -> bool {
         if self.left == 0 {
             return false;
         }
-        eff.send(dialer, DialerMsg::Dial(peer)).await;
+        eff.send(dialer, DialerMsg::Dial { id, peer }).await;
         self.left -= 1;
         true
     }
@@ -216,7 +222,13 @@ impl Display for DesiredBearer {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 enum OutboundIntent {
-    Dialing { since: Instant, candidate: PeerCandidate },
+    Dialing {
+        id: amaru_protocols::dialer::DialId,
+        since: Instant,
+        candidate: PeerCandidate,
+        /// Set once the dialer has a socket. Closes match this id.
+        conn: Option<ConnectionId>,
+    },
     Connected(DesiredBearer),
 }
 
@@ -296,6 +308,8 @@ pub struct PeerSelection {
     next_evict_at: Option<Instant>,
     /// Configured `--peer` addresses. They are dialled outside [`Self::target_upstream_peers`].
     static_candidates: BTreeSet<PeerCandidate>,
+    /// Next [`amaru_protocols::dialer::DialId`]. Stage state, so a replay mints the same ids.
+    next_dial_id: u64,
     /// Stage that schedules the next static lookup. The timer lives there.
     resolver_monitor: StageRef<crate::stages::resolver_reload::ResolverReloadMsg>,
     /// Static names whose next lookup is already scheduled on `resolver_monitor`.
@@ -328,6 +342,7 @@ impl PartialEq for PeerSelection {
             && self.static_candidates == other.static_candidates
             && self.resolver_monitor == other.resolver_monitor
             && self.static_monitored == other.static_monitored
+            && self.next_dial_id == other.next_dial_id
     }
 }
 
@@ -344,6 +359,8 @@ pub enum PeerSelectionMsg {
     AddPeer(Peer),
     /// DNS result for a selected bootstrap [`amaru_kernel::PeerCandidate`] (at most one [`Peer`]).
     Resolved(ResolvePeerCandidateResult),
+    /// The dialer finished one attempt. Matched by [`amaru_protocols::dialer::DialId`].
+    DialReported(amaru_protocols::dialer::DialReport),
     /// Wake from the single timeout.
     Tick,
 }
@@ -400,6 +417,7 @@ impl PeerSelection {
             static_candidates: BTreeSet::new(),
             resolver_monitor: StageRef::blackhole(),
             static_monitored: BTreeSet::new(),
+            next_dial_id: 1,
         }
     }
 
@@ -493,7 +511,8 @@ impl PeerSelection {
         let recorded =
             self.carried_dial.get(&peer).map(|carried| carried.candidate.clone()).unwrap_or_else(|| candidate.clone());
         let dialer = self.dialer.clone();
-        if !budget.send_dial(eff, &dialer, peer).await {
+        let id = self.mint_dial_id();
+        if !budget.send_dial(eff, &dialer, id, peer).await {
             return false;
         }
         self.carried_dial.remove(&peer);
@@ -502,8 +521,59 @@ impl PeerSelection {
             self.bound.insert(candidate.clone(), peer);
         }
         info!(protocols::peer_selection::peer::ADDED, peer, candidate = recorded.clone(), was_banned = false);
-        self.outbound_peers.insert(peer, OutboundIntent::Dialing { since: now, candidate: recorded });
+        self.outbound_peers.insert(peer, OutboundIntent::Dialing { id, since: now, candidate: recorded, conn: None });
         true
+    }
+
+    fn mint_dial_id(&mut self) -> amaru_protocols::dialer::DialId {
+        let id = amaru_protocols::dialer::DialId::new(self.next_dial_id);
+        self.next_dial_id = self.next_dial_id.wrapping_add(1);
+        id
+    }
+
+    fn peer_for_dial(&self, id: amaru_protocols::dialer::DialId) -> Option<Peer> {
+        self.outbound_peers.iter().find_map(|(peer, intent)| match intent {
+            OutboundIntent::Dialing { id: dial_id, .. } if *dial_id == id => Some(*peer),
+            OutboundIntent::Dialing { .. } | OutboundIntent::Connected(_) => None,
+        })
+    }
+
+    async fn apply_dial_report(
+        &mut self,
+        report: amaru_protocols::dialer::DialReport,
+        eff: &Effects<PeerSelectionMsg>,
+    ) {
+        use amaru_protocols::dialer::DialReport;
+        let (id, established) = match report {
+            DialReport::Established { id, conn_id } => (id, Some(conn_id)),
+            DialReport::Failed { id } => (id, None),
+            DialReport::Dropped { id } => {
+                if let Some(peer) = self.peer_for_dial(id) {
+                    self.outbound_peers.remove(&peer);
+                }
+                return;
+            }
+        };
+        let Some(peer) = self.peer_for_dial(id) else { return };
+        if let Some(conn_id) = established {
+            if let Some(OutboundIntent::Dialing { conn, .. }) = self.outbound_peers.get_mut(&peer) {
+                *conn = Some(conn_id);
+            }
+            return;
+        }
+        let candidate = match self.outbound_peers.remove(&peer) {
+            Some(OutboundIntent::Dialing { candidate, .. }) => candidate,
+            other => {
+                if let Some(intent) = other {
+                    self.outbound_peers.insert(peer, intent);
+                }
+                return;
+            }
+        };
+        let now = eff.clock().await;
+        let names = self.related_candidates(peer, eff).await;
+        self.unbind_peer(&peer);
+        self.hold_dial_many(peer, names.into_iter().chain(std::iter::once(candidate)), now, DIAL_HOLDOFF);
     }
 
     /// Hold `peer` and `also` until `now + hold`. A later call keeps the further deadline.
@@ -930,7 +1000,7 @@ impl PeerSelection {
             .outbound_peers
             .iter()
             .filter_map(|(peer, intent)| match intent {
-                OutboundIntent::Dialing { since, candidate } => Some((*peer, *since, candidate.clone())),
+                OutboundIntent::Dialing { since, candidate, .. } => Some((*peer, *since, candidate.clone())),
                 OutboundIntent::Connected(_) => None,
             })
             .collect();
@@ -1849,11 +1919,15 @@ pub async fn stage(mut state: PeerSelection, msg: PeerSelectionMsg, eff: Effects
                 let candidate = PeerCandidate::from(peer);
                 info!(protocols::peer_selection::peer::ADDED, peer, candidate = candidate.clone(), was_banned);
                 let now = eff.clock().await;
-                eff.send(&state.dialer, DialerMsg::Dial(peer)).await;
-                state.outbound_peers.insert(peer, OutboundIntent::Dialing { since: now, candidate });
+                let id = state.mint_dial_id();
+                eff.send(&state.dialer, DialerMsg::Dial { id, peer }).await;
+                state.outbound_peers.insert(peer, OutboundIntent::Dialing { id, since: now, candidate, conn: None });
             } else {
                 info!(protocols::peer_selection::peer::ADD_SKIPPED, peer, reason = "already_added");
             }
+        }
+        PeerSelectionMsg::DialReported(report) => {
+            state.apply_dial_report(report, &eff).await;
         }
         PeerSelectionMsg::Resolved(ResolvePeerCandidateResult { candidate, origin, peer, failure, recheck_after }) => {
             state.pending_resolve.remove(&candidate);

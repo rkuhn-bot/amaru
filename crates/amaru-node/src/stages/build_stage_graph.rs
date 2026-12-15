@@ -270,6 +270,7 @@ pub fn build_stage_graph(
         amaru_protocols::dialer::Dialer::new(
             amaru_protocols::dialer::DEFAULT_CONNECTION_TIMEOUT,
             manager_stage.clone(),
+            peer_selection_ref.clone().contramap(PeerSelectionMsg::DialReported),
         ),
     );
     let resolver_reload = stage_graph.wire_up(resolver_reload, ResolverReload::watching(peer_selection_ref.clone()));
