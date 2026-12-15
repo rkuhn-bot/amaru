@@ -121,7 +121,13 @@ impl Connection {
         if self.aborted.load(Ordering::Acquire) {
             return Ok(());
         }
-        if let Some(sock) = self.linger.lock().take() {
+        // The guard must end before the socket is put back. `if let` would keep it
+        // for the whole body, and locking `linger` again never returns.
+        let duplicate = {
+            let mut slot = self.linger.lock();
+            slot.take()
+        };
+        if let Some(sock) = duplicate {
             if let Err(err) = sock.set_linger(Some(Duration::ZERO)) {
                 *self.linger.lock() = Some(sock);
                 return Err(err);
@@ -147,6 +153,18 @@ impl Connection {
     #[cfg(test)]
     fn discard_duplicate(&self) {
         drop(self.linger.lock().take());
+    }
+
+    /// Replace the duplicate with an open file that is not a socket. `set_linger` then fails,
+    /// which is the path that used to lock `linger` twice.
+    #[cfg(all(test, unix))]
+    fn install_unusable_duplicate(&self) -> std::io::Result<()> {
+        let file = std::fs::File::open("/dev/null")?;
+        let fd = std::os::fd::IntoRawFd::into_raw_fd(file);
+        // SAFETY: `fd` is open. `Socket` becomes its owner and closes it.
+        let sock = unsafe { <socket2::Socket as std::os::fd::FromRawFd>::from_raw_fd(fd) };
+        *self.linger.lock() = Some(sock);
+        Ok(())
     }
 
     pub fn peer_addr(&self) -> SocketAddr {
@@ -998,6 +1016,39 @@ mod tests {
         let id = connections.connect(Peer::try_from(addr)?, Duration::from_secs(1)).await?;
         timeout(Duration::from_secs(1), peer_rx).await??;
         let _ = id;
+        timeout(Duration::from_secs(1), connections.shutdown()).await?;
+        let read = timeout(Duration::from_secs(1), server).await?.map_err(|err| anyhow::anyhow!("{err}"))?;
+        match read {
+            Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => Ok(()),
+            Ok(0) => anyhow::bail!("peer saw a graceful end"),
+            Ok(n) => anyhow::bail!("peer read {n} bytes"),
+            Err(err) => Err(err.into()),
+        }
+    }
+
+    /// `set_linger` on the duplicate fails. `abort` must return that error, not lock
+    /// `linger` again and never come back. Shutdown then sets linger on the write half.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn close_returns_when_the_duplicate_rejects_linger() -> anyhow::Result<()> {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
+        let addr = listener.local_addr()?;
+        let (peer_tx, peer_rx) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await?;
+            peer_tx.send(()).map_err(|_| std::io::Error::other("test dropped the peer"))?;
+            let mut buf = [0u8; 8];
+            stream.read(&mut buf).await
+        });
+        let connections = TokioConnections::new(1024);
+        let id = connections.connect(Peer::try_from(addr)?, Duration::from_secs(1)).await?;
+        timeout(Duration::from_secs(1), peer_rx).await??;
+        connections.inner.connections.lock().get(&id).expect("connected").install_unusable_duplicate()?;
+
+        let failed = timeout(Duration::from_secs(1), connections.close(id)).await?;
+        assert!(failed.is_err(), "close must return when the duplicate rejects linger");
+        assert!(connections.local_addr(id).await.is_ok(), "the id stays for another try");
+
         timeout(Duration::from_secs(1), connections.shutdown()).await?;
         let read = timeout(Duration::from_secs(1), server).await?.map_err(|err| anyhow::anyhow!("{err}"))?;
         match read {
