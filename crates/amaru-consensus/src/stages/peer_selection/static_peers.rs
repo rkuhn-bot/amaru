@@ -136,8 +136,9 @@ impl PeerSelection {
     /// Previous live socket of a configured hostname, when it must be dropped.
     ///
     /// The resolutions table already holds the new address when this runs, so the
-    /// previous address is the live binding. A socket the operator also listed in
-    /// `--peer` is not dropped. A literal socket candidate has no previous name.
+    /// previous address is the live binding. Only this name is unbound. The socket
+    /// stays when the operator listed it, or when another static name still resolves
+    /// to it. A literal socket candidate has no previous name.
     pub(super) async fn replace_static_resolution(
         &mut self,
         candidate: &PeerCandidate,
@@ -147,18 +148,22 @@ impl PeerSelection {
         if !self.resolves_by_name(candidate, eff).await {
             return None;
         }
-        let previous = self.bound.get(candidate).copied().filter(|bound| *bound != peer);
-        if previous.is_some() {
-            self.bound.remove(candidate);
+        let previous = self.bound.get(candidate).copied().filter(|bound| *bound != peer)?;
+        self.bound.remove(candidate);
+        if self.is_static_peer(&previous, eff).await {
+            return None;
         }
-        previous.filter(|previous| !self.static_candidates.contains(&PeerCandidate::from(*previous)))
+        Some(previous)
     }
 
-    /// Drop a socket that a configured hostname no longer resolves to.
+    /// A configured hostname no longer resolves to this socket.
+    ///
+    /// An in-flight dial is cancelled. A live bearer is lowered to [`MiniProtocolUse::None`]
+    /// and left in place, so the cold path disconnects it once the connection reports that
+    /// use. The name binding is dropped either way.
     pub(super) async fn retire_replaced_static(&mut self, peer: Peer, eff: &Effects<PeerSelectionMsg>) {
         self.dial_holdoff.remove(&PeerCandidate::from(peer));
         self.carried_dial.remove(&peer);
-        self.demoted_until.remove(&peer);
         self.unbind_peer(&peer);
         let inbound = self.inbound_peers.remove(&peer);
         let outbound = self.outbound_peers.remove(&peer);
@@ -166,11 +171,33 @@ impl PeerSelection {
         if matches!(outbound, Some(OutboundIntent::Dialing { .. })) {
             eff.send(&self.dialer, amaru_protocols::dialer::DialerMsg::Cancel(peer)).await;
         }
-        if let Some(bearer) = inbound {
-            eff.send(&self.manager, ManagerMessage::Disconnect(peer, bearer.id)).await;
+        let now = eff.clock().await;
+        if let Some(mut bearer) = inbound {
+            lower_to_none(&mut bearer, now);
+            eff.send(
+                &self.manager,
+                ManagerMessage::SetLocalUse { peer, conn_id: bearer.id, local_use: MiniProtocolUse::None },
+            )
+            .await;
+            self.inbound_peers.insert(peer, bearer);
         }
-        if let Some(OutboundIntent::Connected(bearer)) = outbound {
-            eff.send(&self.manager, ManagerMessage::Disconnect(peer, bearer.id)).await;
+        if let Some(OutboundIntent::Connected(mut bearer)) = outbound {
+            lower_to_none(&mut bearer, now);
+            eff.send(
+                &self.manager,
+                ManagerMessage::SetLocalUse { peer, conn_id: bearer.id, local_use: MiniProtocolUse::None },
+            )
+            .await;
+            self.outbound_peers.insert(peer, OutboundIntent::Connected(bearer));
+        }
+        // A duplex inbound with wanted None is otherwise eligible for promotion, which
+        // would undo this close. The hold lasts until the bearer is dropped.
+        let kept = self.inbound_peers.contains_key(&peer)
+            || matches!(self.outbound_peers.get(&peer), Some(OutboundIntent::Connected(_)));
+        if kept {
+            self.demoted_until.insert(peer, now + super::RETIRED_SOCKET_HOLD);
+        } else {
+            self.demoted_until.remove(&peer);
         }
     }
 
@@ -241,4 +268,9 @@ impl PeerSelection {
     pub(super) async fn remember_static(&self, peer: Peer, eff: &Effects<PeerSelectionMsg>) {
         eff.send(&self.manager, ManagerMessage::RememberStatic(peer)).await;
     }
+}
+
+fn lower_to_none(bearer: &mut super::DesiredBearer, now: Instant) {
+    bearer.set_wanted(MiniProtocolUse::None);
+    bearer.local_use_sent_at = Some(now);
 }

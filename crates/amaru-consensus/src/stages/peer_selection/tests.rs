@@ -512,6 +512,201 @@ fn a_configured_socket_stays_when_a_hostname_moves_off_it() {
 }
 
 #[test]
+fn a_shared_socket_stays_when_one_static_name_moves() {
+    let host_a = PeerCandidate::host("host-a.example".parse().unwrap(), 3001);
+    let host_b = PeerCandidate::host("host-b.example".parse().unwrap(), 3001);
+    let kept = TestPrep::peer("9.9.9.9:9");
+    let moved = TestPrep::peer("8.8.8.8:8");
+    let conn_id = ConnectionId::initial();
+    let mut prep = test_prep(&[]);
+    prep.extra_static.insert(host_a.clone());
+    prep.extra_static.insert(host_b.clone());
+    prep.state.target_upstream_peers = 0;
+    far_deadlines(&mut prep.state);
+    prep.state.bound.insert(host_a.clone(), kept);
+    prep.state.bound.insert(host_b.clone(), kept);
+    prep.state
+        .outbound_peers
+        .insert(kept, connected(kept, conn_id, MiniProtocolUse::Diffusion, MiniProtocolUse::Diffusion));
+    prep.resolutions.insert(host_a.clone(), vec![(NON_SRV_PRIORITY, moved)]);
+    prep.resolutions.insert(host_b.clone(), vec![(NON_SRV_PRIORITY, kept)]);
+
+    let (running, _guards, _logs) = crate::stages::peer_selection::test_setup::setup_preload(
+        &prep,
+        [PeerSelectionMsg::Resolved(ResolvePeerCandidateResult {
+            candidate: host_a.clone(),
+            origin: crate::performance::PeerSource::Static,
+            peer: Some(moved),
+        })],
+    );
+
+    let state = ps_state(&running);
+    assert_eq!(state.bound.get(&host_b).copied(), Some(kept));
+    assert_eq!(state.bound.get(&host_a).copied(), Some(moved));
+    assert!(matches!(state.outbound_peers.get(&kept), Some(OutboundIntent::Connected(_))));
+    assert!(matches!(state.outbound_peers.get(&moved), Some(OutboundIntent::Dialing { .. })));
+    let sends = manager_sends(&running);
+    assert!(!sends.iter().any(|msg| matches!(msg, ManagerMessage::ForgetStatic(peer) if *peer == kept)));
+    assert!(!sends.iter().any(|msg| matches!(msg, ManagerMessage::Disconnect(peer, _) if *peer == kept)));
+    assert!(sends.iter().any(|msg| matches!(msg, ManagerMessage::RememberStatic(peer) if *peer == moved)));
+    assert!(!dialer_sends(&running).iter().any(|msg| matches!(msg, DialerMsg::Cancel(peer) if *peer == kept)));
+}
+
+#[test]
+fn a_moved_static_name_lowers_the_old_socket_before_disconnect() {
+    let name = relay();
+    let old = TestPrep::peer("9.9.9.9:9");
+    let moved = TestPrep::peer("8.8.8.8:8");
+    let conn_id = ConnectionId::initial();
+    let mut prep = test_prep(&[]);
+    prep.extra_static.insert(name.clone());
+    prep.state.target_upstream_peers = 0;
+    far_deadlines(&mut prep.state);
+    prep.state.bound.insert(name.clone(), old);
+    let mut bearer = adopt(
+        &view_conn(old, conn_id, ConnectionDirection::Outbound, MiniProtocolUse::Diffusion),
+        MiniProtocolUse::Diffusion,
+    );
+    bearer.remote_was_hot = true;
+    bearer.local_use_sent_at = Some(sim_t0());
+    prep.state.outbound_peers.insert(old, OutboundIntent::Connected(bearer));
+    prep.resolutions.insert(name.clone(), vec![(NON_SRV_PRIORITY, moved)]);
+    let mut record = cold_inbound(old, conn_id, false);
+    record.direction = ConnectionDirection::Outbound;
+    record.local_use = MiniProtocolUse::Diffusion;
+    prep.established_connections.push(record);
+
+    let (mut running, _guards, _logs) = crate::stages::peer_selection::test_setup::setup_preload(
+        &prep,
+        [PeerSelectionMsg::Resolved(ResolvePeerCandidateResult {
+            candidate: name.clone(),
+            origin: crate::performance::PeerSource::Static,
+            peer: Some(moved),
+        })],
+    );
+
+    let sends = manager_sends(&running);
+    assert!(sends.iter().any(|msg| matches!(msg, ManagerMessage::ForgetStatic(peer) if *peer == old)));
+    assert!(sends.iter().any(|msg| matches!(
+        msg,
+        ManagerMessage::SetLocalUse { peer, local_use, .. }
+            if *peer == old && *local_use == MiniProtocolUse::None
+    )));
+    assert!(disconnects(&running).is_empty());
+    match ps_state(&running).outbound_peers.get(&old) {
+        Some(OutboundIntent::Connected(bearer)) => {
+            assert_eq!(bearer.wanted, MiniProtocolUse::None);
+            assert_eq!(bearer.applied, MiniProtocolUse::Diffusion);
+        }
+        other => panic!("old socket kept while diffusion is still applied, got {other:?}"),
+    }
+
+    let past = sim_t0() + REMOTE_COLD_DWELL + Duration::from_secs(5);
+    drive_until(&mut running, past);
+    assert!(disconnects(&running).is_empty(), "the stop has not reported None");
+
+    let performance = running.resources().get::<ResourcePerformance>().expect("performance").clone();
+    performance.record_local_use_applied(PeerCandidate::from(old), conn_id, MiniProtocolUse::None, observed_now());
+    prep.rt.block_on(performance.remote_use(conn_id));
+    drive_until(&mut running, past + Duration::from_secs(1));
+    assert_eq!(disconnects(&running), vec![(old, conn_id)]);
+}
+
+#[test]
+fn a_retired_duplex_inbound_is_not_promoted_again() {
+    let name = relay();
+    let old = TestPrep::peer("9.9.9.9:9");
+    let moved = TestPrep::peer("8.8.8.8:8");
+    let conn_id = ConnectionId::initial();
+    let mut prep = test_prep(&[]);
+    prep.extra_static.insert(name.clone());
+    prep.state.target_upstream_peers = 1;
+    far_deadlines(&mut prep.state);
+    prep.state.bound.insert(name.clone(), old);
+    let mut bearer = adopt(
+        &view_conn(old, conn_id, ConnectionDirection::Inbound, MiniProtocolUse::Diffusion),
+        MiniProtocolUse::Diffusion,
+    );
+    bearer.local_use_sent_at = Some(sim_t0());
+    prep.state.inbound_peers.insert(old, bearer);
+    prep.resolutions.insert(name.clone(), vec![(NON_SRV_PRIORITY, moved)]);
+
+    let (running, _guards, _logs) = crate::stages::peer_selection::test_setup::setup_preload(
+        &prep,
+        [PeerSelectionMsg::Resolved(ResolvePeerCandidateResult {
+            candidate: name.clone(),
+            origin: crate::performance::PeerSource::Static,
+            peer: Some(moved),
+        })],
+    );
+
+    let sends = manager_sends(&running);
+    assert!(sends.iter().any(|msg| matches!(
+        msg,
+        ManagerMessage::SetLocalUse { peer, local_use, .. }
+            if *peer == old && *local_use == MiniProtocolUse::None
+    )));
+    assert!(!sends.iter().any(|msg| matches!(
+        msg,
+        ManagerMessage::SetLocalUse { peer, local_use, .. }
+            if *peer == old && *local_use == MiniProtocolUse::Diffusion
+    )));
+    let state = ps_state(&running);
+    let bearer = state.inbound_peers.get(&old).expect("inbound kept");
+    assert_eq!(bearer.wanted, MiniProtocolUse::None);
+    assert!(state.demoted_until.contains_key(&old));
+}
+
+#[test]
+fn a_retired_inbound_stays_lowered_when_the_outbound_leaves() {
+    let name = relay();
+    let old = TestPrep::peer("9.9.9.9:9");
+    let moved = TestPrep::peer("8.8.8.8:8");
+    let mut ids = ConnectionId::initial();
+    let inbound_id = ids.get_and_increment();
+    let outbound_id = ids.get_and_increment();
+    let mut prep = test_prep(&[]);
+    prep.extra_static.insert(name.clone());
+    prep.state.target_upstream_peers = 1;
+    far_deadlines(&mut prep.state);
+    prep.state.bound.insert(name.clone(), old);
+    let mut inbound = adopt(
+        &view_conn(old, inbound_id, ConnectionDirection::Inbound, MiniProtocolUse::Diffusion),
+        MiniProtocolUse::Diffusion,
+    );
+    inbound.local_use_sent_at = Some(sim_t0());
+    prep.state.inbound_peers.insert(old, inbound);
+    prep.state
+        .outbound_peers
+        .insert(old, connected(old, outbound_id, MiniProtocolUse::Diffusion, MiniProtocolUse::Diffusion));
+    prep.resolutions.insert(name.clone(), vec![(NON_SRV_PRIORITY, moved)]);
+    let mut record = cold_inbound(old, inbound_id, true);
+    record.local_use = MiniProtocolUse::Diffusion;
+    prep.established_connections.push(record);
+
+    let (mut running, _guards, _logs) = crate::stages::peer_selection::test_setup::setup_preload(
+        &prep,
+        [PeerSelectionMsg::Resolved(ResolvePeerCandidateResult {
+            candidate: name.clone(),
+            origin: crate::performance::PeerSource::Static,
+            peer: Some(moved),
+        })],
+    );
+    // The outbound is not in the view, so the next round drops it. The inbound is still stopping.
+    drive_until(&mut running, sim_t0() + super::TICK_INTERVAL + Duration::from_millis(1));
+
+    assert!(!manager_sends(&running).iter().any(|msg| matches!(
+        msg,
+        ManagerMessage::SetLocalUse { peer, local_use, .. }
+            if *peer == old && *local_use == MiniProtocolUse::Diffusion
+    )));
+    let state = ps_state(&running);
+    assert_eq!(state.inbound_peers.get(&old).expect("inbound kept").wanted, MiniProtocolUse::None);
+    assert!(state.demoted_until.contains_key(&old));
+    assert!(!state.outbound_peers.contains_key(&old));
+}
+
+#[test]
 fn a_banned_static_peer_is_not_dialed() {
     let peer = TestPrep::peer("10.0.0.1:1");
     let mut prep = test_prep(&["10.0.0.1:1"]);
@@ -1383,6 +1578,40 @@ fn an_outbound_close_while_the_inbound_is_up_ends_the_carried_dial() {
         Level::DEBUG,
         &["peer_selection.peer.disconnected", "peer=\"9.9.9.9:9\"", "candidate=\"relay.example:3001\""],
     );
+}
+
+#[test]
+fn an_outbound_close_keeps_a_lowered_inbound_down() {
+    let peer = TestPrep::peer("9.9.9.9:9");
+    let mut ids = ConnectionId::initial();
+    let inbound_id = ids.get_and_increment();
+    let outbound_id = ids.get_and_increment();
+    let mut prep = test_prep(&[]);
+    prep.state.target_upstream_peers = 1;
+    far_deadlines(&mut prep.state);
+    let mut inbound = adopt(
+        &view_conn(peer, inbound_id, ConnectionDirection::Inbound, MiniProtocolUse::Diffusion),
+        MiniProtocolUse::None,
+    );
+    inbound.local_use_sent_at = Some(sim_t0());
+    prep.state.inbound_peers.insert(peer, inbound);
+    prep.state.carried_dial.insert(peer, carried_dial(relay(), inbound_id));
+    prep.state.demoted_until.insert(peer, sim_t0() + Duration::from_secs(24 * 60 * 60));
+    let mut view = close_at_start(peer, outbound_id);
+    view.connections = vec![view_conn(peer, inbound_id, ConnectionDirection::Inbound, MiniProtocolUse::Diffusion)];
+    prep.scripted_view = Some(view);
+
+    let (running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Tick);
+
+    let state = ps_state(&running);
+    assert!(state.carried_dial.is_empty());
+    assert_eq!(state.inbound_peers.get(&peer).expect("inbound kept").wanted, MiniProtocolUse::None);
+    assert!(state.demoted_until.contains_key(&peer));
+    assert!(!manager_sends(&running).iter().any(|msg| matches!(
+        msg,
+        ManagerMessage::SetLocalUse { peer: got, local_use, .. }
+            if *got == peer && *local_use == MiniProtocolUse::Diffusion
+    )));
 }
 
 #[test]
