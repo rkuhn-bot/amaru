@@ -15,7 +15,7 @@
 use amaru_pure_stage::DeserializerGuards;
 
 use crate::{
-    accept, blockfetch, chainsync, connection, handshake, keepalive, manager,
+    accept, blockfetch, chainsync, connection, dialer, handshake, keepalive, manager,
     mempool_effects::SerializableMempoolState, mux, network_effects, peer_sharing, peer_tracking_effects,
     store_effects, tx_submission,
 };
@@ -29,6 +29,7 @@ where
     guards.extend(blockfetch::register_deserializers());
     guards.extend(chainsync::register_deserializers());
     guards.extend(connection::register_deserializers::<MempoolState>());
+    guards.extend(dialer::register_deserializers());
     guards.extend(handshake::register_deserializers());
     guards.extend(keepalive::register_deserializers());
     guards.extend(manager::register_deserializers::<MempoolState>());

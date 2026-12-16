@@ -31,10 +31,9 @@ use crate::{
     blockfetch::Blocks,
     chainsync::ChainSyncInitiatorMsg,
     connection::{self, ConnectionMessage, MiniProtocolUse},
-    dialer,
     mempool_effects::SerializableMempoolState,
     metrics_effects::{Metrics, MetricsOps},
-    network_effects::{ConnectError, Network, NetworkOps},
+    network_effects::{Network, NetworkOps},
     peer_sharing::{SHARE_REQUEST_AMOUNT, SHARE_REQUEST_INITIAL_DELAY, SHARE_REQUEST_INTERVAL},
     peer_tracking::observed_at,
     peer_tracking_effects::PeerTrack,
@@ -48,11 +47,6 @@ mod tests;
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ManagerMessage {
-    /// Start one outbound connection attempt to the given peer.
-    ///
-    /// A failed attempt is written to the peer-tracking resource and is not retried.
-    /// The manager does not redial after this attempt.
-    AddPeer(Peer),
     /// Remove a peer and terminate all of its connections.
     RemovePeer(Peer),
     /// Terminate the given connection only.
@@ -66,12 +60,6 @@ pub enum ManagerMessage {
     FetchBlocks { from: Point, through: Point, cr: StageRef<Blocks>, id: u64, peers: Option<Vec<Peer>> },
     /// Advertise this new tip to all downstream peers.
     NewTip(Point, TraceContext<CarriedHeader>),
-    /// INTERNAL message sent by the dialer stage after a connection attempt completes.
-    ///
-    /// `attempt` is the dial [`AddPeer`](ManagerMessage::AddPeer) accepted. A connect error has
-    /// no [`ConnectionId`]; the attempt number is what ties it to that dial. Two attempts to the
-    /// same peer can finish out of order.
-    ConnectionResult { peer: Peer, attempt: u64, result: Result<ConnectionId, ConnectError> },
     /// INTERNAL message sent from the connection stage only!
     ///
     /// Must contain the connection ID so that we can then close the actual socket;
@@ -83,7 +71,7 @@ pub enum ManagerMessage {
     /// INTERNAL message: an outbound socket is already connected.
     ///
     /// The manager owns the socket from here. It claims the outbound slot and
-    /// starts the connection stage. The dialer still reports [`Self::ConnectionResult`].
+    /// starts the connection stage.
     Dialed(Peer, ConnectionId),
     /// INTERNAL Sent by the connection stage after a successful handshake.
     /// The manager records the bearer, including full-duplex status, on the performance resource.
@@ -111,13 +99,11 @@ pub enum ManagerMessage {
 impl ManagerMessage {
     fn message_type(&self) -> &'static str {
         match self {
-            ManagerMessage::AddPeer(_) => "AddPeer",
             ManagerMessage::RemovePeer(_) => "RemovePeer",
             ManagerMessage::Disconnect(..) => "Disconnect",
             ManagerMessage::Listen(_) => "Listen",
             ManagerMessage::FetchBlocks { .. } => "FetchBlocks",
             ManagerMessage::NewTip(_, _) => "NewTip",
-            ManagerMessage::ConnectionResult { .. } => "ConnectionResult",
             ManagerMessage::ConnectionDied(..) => "ConnectionDied",
             ManagerMessage::Accepted(..) => "Accepted",
             ManagerMessage::Dialed(..) => "Dialed",
@@ -139,9 +125,8 @@ impl ManagerMessage {
 /// One listener cannot have two live sockets from that address, so a new inbound replaces
 /// the bearer still recorded for it.
 ///
-/// Outbound connections are controlled and to a given peer only one may be initiated at
-/// a time. The [`Peer`] we connect to may also show up as inbound, therefore we need to
-/// keep these separate.
+/// A peer has at most one outbound slot. That peer may also show up as inbound, so the
+/// two directions stay separate.
 ///
 /// ## Design
 ///
@@ -157,28 +142,21 @@ impl ManagerMessage {
 /// peer cannot fill unbounded buffers. Nothing is written. When a connection dies, there are
 /// no retries.
 ///
-/// An outbound connection is initiated by sending `ManagerMessage::AddPeer`. The manager makes
-/// one attempt. If it fails, the failure is written to the peer-tracking resource and the manager
-/// does not retry. After a successful connection and handshake, the bearer is written the same way.
-/// When the connection dies, the close is written and the manager does **not** redial. Peer
-/// selection asks the dialer for another connect.
-///
-/// An already connected outbound socket is handed over with [`ManagerMessage::Dialed`]. The
-/// manager owns that socket from then on and starts the connection stage the same way as a
-/// successful connect. A handover is refused when that peer's outbound slot is already held,
-/// or when the connection id is already outstanding: the socket is closed once and no stage
-/// starts.
+/// An outbound socket arrives already connected, as [`ManagerMessage::Dialed`]. The manager
+/// claims the outbound slot and starts the connection stage. It does not open sockets.
+/// A handover is refused when that peer's outbound slot is already held, or when the
+/// connection id is already outstanding: the socket is closed once and no stage starts.
+/// When the connection dies, the close is written. Peer selection asks the dialer for another
+/// connect.
 ///
 /// A message that names a [`ConnectionId`] is applied only while that id is still outstanding:
 /// the handshake has not finished, or the bearer is live. A handshake, death, disconnect, or
 /// local-use message for any other id is ignored. It does not record a connect failure, a close,
-/// or a new bearer.
+/// or a new bearer. A socket that dies before its handshake records one connect failure.
 ///
 /// The socket is closed when this manager asks the connection stage to stop, and again when that
 /// stage has terminated. The second close may find the socket already gone; that error is logged
-/// at debug. A connect error carries no connection id. It counts only for the `AddPeer` attempt
-/// that is still outstanding. A success for an attempt that was dropped closes that socket and
-/// does not start a connection stage.
+/// at debug.
 ///
 /// A second outbound handshake for a peer that already has an outbound bearer does not write
 /// another bearer. When that extra bearer later dies, including after the outbound slot has
@@ -194,9 +172,6 @@ pub struct Manager<MempoolState = ()> {
     connections: BTreeMap<ConnectionId, Connection>,
     /// Sockets whose connection stage is running and whose handshake has not finished.
     pending: BTreeMap<ConnectionId, PendingConn>,
-    /// Next [`OutboundState::Scheduled`] attempt. Starts at 1.
-    next_attempt: u64,
-    connector: StageRef<dialer::DialerMsg>,
     magic: NetworkMagic,
     config: ManagerConfig,
     era_history: Arc<EraHistory>,
@@ -213,12 +188,6 @@ pub struct Manager<MempoolState = ()> {
 enum OutboundState {
     #[default]
     None,
-    /// `AddPeer` was accepted. `attempt` identifies this dial. `conn_id` is set once the socket
-    /// exists and the connection stage is running, still before handshake.
-    Scheduled {
-        attempt: u64,
-        conn_id: Option<ConnectionId>,
-    },
     /// An outbound socket was handed over already connected. The connection stage is running
     /// and the handshake has not finished.
     Handshaking {
@@ -286,8 +255,6 @@ where
             peers: BTreeMap::new(),
             connections: BTreeMap::new(),
             pending: BTreeMap::new(),
-            next_attempt: 1,
-            connector: StageRef::blackhole(),
             magic,
             config,
             era_history,
@@ -310,11 +277,9 @@ where
     }
 }
 
-/// Parameters for the Manager: connection timeout, reconnection delay, etc...
+/// Parameters for the Manager: reconnection delay, inbound limit, and the rest of the session.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ManagerConfig {
-    /// How long one outbound TCP connect attempt may run before it fails.
-    pub connection_timeout: Duration,
     pub reconnect_delay: Duration,
     pub accept_interval: Duration,
     pub tx_submission_params: ResponderParams,
@@ -383,11 +348,6 @@ impl ManagerConfig {
         self
     }
 
-    pub fn with_connection_timeout(mut self, connection_timeout: Duration) -> Self {
-        self.connection_timeout = connection_timeout;
-        self
-    }
-
     pub fn with_accept_interval(mut self, accept_interval: Duration) -> Self {
         self.accept_interval = accept_interval;
         self
@@ -428,7 +388,6 @@ impl ManagerConfig {
 impl Default for ManagerConfig {
     fn default() -> Self {
         Self {
-            connection_timeout: Duration::from_secs(2),
             reconnect_delay: Duration::from_secs(2),
             accept_interval: Duration::from_millis(100),
             tx_submission_params: ResponderParams::default(),
@@ -449,35 +408,8 @@ impl<MempoolState> Manager<MempoolState>
 where
     MempoolState: SerializableMempoolState,
 {
-    async fn add_peer(&mut self, peer: Peer, eff: &Effects<ManagerMessage>) {
-        let already_dialing = matches!(
-            self.peers.get(&peer).map(|state| &state.outbound),
-            Some(OutboundState::Connected { .. } | OutboundState::Scheduled { .. } | OutboundState::Handshaking { .. },)
-        );
-        if already_dialing {
-            info!(protocols::manager::peer::CONNECT_DISCARDED, peer, reason = "already_connected_or_scheduled");
-            return;
-        }
-        let attempt = self.next_attempt;
-        self.next_attempt = self.next_attempt.wrapping_add(1);
-        info!(protocols::manager::peer::CONNECT, peer);
-        self.peers.entry(peer).or_default().outbound = OutboundState::Scheduled { attempt, conn_id: None };
-        eff.ensure_child(&mut self.connector, "connector", dialer::stage, || {
-            dialer::Dialer::new(self.config.connection_timeout, eff.me())
-        })
-        .await;
-        eff.send(&self.connector, dialer::DialerMsg::Connect { peer, attempt }).await;
-    }
-
-    /// The dial `AddPeer` still has outstanding, before its socket id is known.
-    fn current_attempt(&self, peer: Peer) -> Option<u64> {
-        match self.peers.get(&peer).map(|state| &state.outbound) {
-            Some(OutboundState::Scheduled { attempt, conn_id: None }) => Some(*attempt),
-            _ => None,
-        }
-    }
-
-    /// Report a failed attempt and forget that dial. The peer stays when an inbound bearer holds it.
+    /// Record the connect failure for a socket that died before its handshake.
+    /// The peer stays when an inbound bearer holds it.
     async fn abandon_attempt(&mut self, peer: Peer, eff: &Effects<ManagerMessage>) {
         let has_inbound = self.peers.get(&peer).is_some_and(|state| state.inbound.is_some());
         if has_inbound {
@@ -490,62 +422,15 @@ where
         record_connect_failed(eff, peer).await;
     }
 
-    async fn connection_result(
-        &mut self,
-        peer: Peer,
-        attempt: u64,
-        result: Result<ConnectionId, ConnectError>,
-        eff: &Effects<ManagerMessage>,
-    ) {
-        match result {
-            Ok(conn_id) => self.connection_succeeded(peer, attempt, conn_id, eff).await,
-            Err(err) => {
-                if self.current_attempt(peer) != Some(attempt) {
-                    return;
-                }
-                info!(protocols::manager::peer::CONNECT_FAILED, peer, error = err.to_string());
-                self.abandon_attempt(peer, eff).await;
-            }
-        }
-    }
-
-    async fn connection_succeeded(
-        &mut self,
-        peer: Peer,
-        attempt: u64,
-        conn_id: ConnectionId,
-        eff: &Effects<ManagerMessage>,
-    ) {
-        if self.outstanding(conn_id) {
-            return;
-        }
-        let bind = self.current_attempt(peer) == Some(attempt);
-        if !bind {
-            debug!(
-                protocols::manager::peer::DISCONNECT_IGNORED,
-                peer,
-                reason = "rejected_duplicate",
-                conn_id = conn_id.as_u64()
-            );
-            close_connection(eff, &peer, conn_id).await;
-            return;
-        }
-        if let Some(state) = self.peers.get_mut(&peer) {
-            state.outbound = OutboundState::Scheduled { attempt, conn_id: Some(conn_id) };
-        }
-        info!(protocols::manager::peer::CONNECTED, peer, conn_id = conn_id.as_u64());
-        self.start_connection_stage(eff, peer, conn_id, ConnectionDirection::Outbound, None).await;
-    }
-
     /// Take an already connected outbound socket.
     ///
     /// The slot is [`OutboundState::Handshaking`] until the handshake finishes. A peer that
-    /// already has a dial or a connection, or a connection id that is already outstanding,
-    /// keeps its state: the socket is closed once and no stage starts.
+    /// already holds an outbound socket, or a connection id that is already outstanding,
+    /// keeps its state: the extra socket is closed once and no stage starts.
     async fn dialed(&mut self, peer: Peer, conn_id: ConnectionId, eff: &Effects<ManagerMessage>) {
         let occupied = matches!(
             self.peers.get(&peer).map(|state| &state.outbound),
-            Some(OutboundState::Connected { .. } | OutboundState::Scheduled { .. } | OutboundState::Handshaking { .. })
+            Some(OutboundState::Connected { .. } | OutboundState::Handshaking { .. })
         );
         if occupied || self.outstanding(conn_id) {
             let reason = if self.outstanding(conn_id) { "connection_outstanding" } else { "outbound_slot_occupied" };
@@ -782,11 +667,8 @@ where
         match direction {
             ConnectionDirection::Outbound => {
                 let bound_here = match &state.outbound {
-                    OutboundState::Scheduled { conn_id: Some(bound), .. } => *bound == conn_id,
                     OutboundState::Handshaking { conn_id: bound } => *bound == conn_id,
-                    OutboundState::None
-                    | OutboundState::Scheduled { conn_id: None, .. }
-                    | OutboundState::Connected { .. } => false,
+                    OutboundState::None | OutboundState::Connected { .. } => false,
                 };
                 if bound_here {
                     state.outbound = OutboundState::Connected { conn_id };
@@ -841,7 +723,7 @@ where
         let inbound = entry.inbound.map(|conn_id| (conn_id, "inbound"));
         let outbound = match entry.outbound {
             OutboundState::Connected { conn_id } => Some((conn_id, "outbound")),
-            OutboundState::None | OutboundState::Scheduled { .. } | OutboundState::Handshaking { .. } => None,
+            OutboundState::None | OutboundState::Handshaking { .. } => None,
         };
         // Both bearers of the peer leave `connections` before the counts are reported once.
         let live: Vec<_> = inbound
@@ -888,11 +770,10 @@ where
             conn_id = conn_id.as_u64()
         );
         let is_current = pending.direction == ConnectionDirection::Outbound
-            && match self.peers.get(&peer).map(|state| &state.outbound) {
-                Some(OutboundState::Scheduled { conn_id: Some(id), .. }) if *id == conn_id => true,
-                Some(OutboundState::Handshaking { conn_id: id }) if *id == conn_id => true,
-                _ => false,
-            };
+            && matches!(
+                self.peers.get(&peer).map(|state| &state.outbound),
+                Some(OutboundState::Handshaking { conn_id: id }) if *id == conn_id
+            );
         if is_current {
             self.abandon_attempt(peer, eff).await;
         }
@@ -1025,12 +906,9 @@ where
 /// The manager stage is responsible for managing the connections to the peers.
 ///
 /// The semantics of the operations are as follows:
-/// - AddPeer: add a peer to the manager unless that peer is already added
+/// - Dialed: take an already connected outbound socket unless that slot or id is taken
 /// - RemovePeer: remove a peer from the manager, which terminates a live bearer or an in-flight
 ///   stage whose connection id is already known
-///
-/// A peer can be added right after being removed. A result for the dial that was cleared does not
-/// attach to the new one. The old socket is closed when that dial is dropped.
 pub async fn stage<MempoolState>(
     mut manager: Manager<MempoolState>,
     msg: ManagerMessage,
@@ -1044,10 +922,6 @@ where
 
     async move {
         match msg {
-            ManagerMessage::AddPeer(peer) => {
-                let span = debug_span!(protocols::manager::peer::ADD, peer);
-                manager.add_peer(peer, &eff).instrument(span.into()).await;
-            }
             ManagerMessage::Accepted(peer, conn_id) => {
                 let span = debug_span!(protocols::manager::peer::ACCEPTED, peer, conn_id = conn_id.as_u64());
                 manager.accepted(peer, conn_id, &eff).instrument(span.into()).await;
@@ -1125,9 +999,6 @@ where
             }
             ManagerMessage::FetchBlocks { from, through, cr, id, peers } => {
                 manager.fetch_blocks(from, through, cr, id, peers, &eff).await;
-            }
-            ManagerMessage::ConnectionResult { peer, attempt, result } => {
-                manager.connection_result(peer, attempt, result, &eff).await;
             }
             ManagerMessage::RememberStatic(peer) => {
                 manager.static_peers.insert(peer);
@@ -1242,12 +1113,10 @@ pub fn register_deserializers<MempoolState>() -> DeserializerGuards
 where
     MempoolState: SerializableMempoolState,
 {
-    let mut guards = vec![
+    vec![
         register_data_deserializer::<Manager<MempoolState>>().boxed(),
         register_data_deserializer::<ManagerMessage>().boxed(),
         register_data_deserializer::<HandshakeAdmission>().boxed(),
         register_data_deserializer::<Instant>().boxed(),
-    ];
-    guards.extend(dialer::register_deserializers());
-    guards
+    ]
 }

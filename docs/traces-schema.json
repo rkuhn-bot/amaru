@@ -8754,24 +8754,6 @@
       "description": "An inbound connection was accepted from a peer",
       "public": true
     },
-    "amaru::protocols::manager::peer::ADD": {
-      "type": "object",
-      "properties": {
-        "peer": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "peer"
-      ],
-      "optional": [],
-      "additionalProperties": false,
-      "name": "add",
-      "kind": "span",
-      "target": "amaru::protocols::manager::peer",
-      "description": "A new peer was added to the manager",
-      "public": true
-    },
     "amaru::protocols::manager::peer::CLOSE_FAILED": {
       "type": "object",
       "properties": {

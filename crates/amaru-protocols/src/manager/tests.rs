@@ -12,8 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#![expect(clippy::wildcard_enum_match_arm)]
-
 use std::{
     collections::BTreeSet,
     sync::{Arc, Mutex},
@@ -38,7 +36,7 @@ use super::{Manager, ManagerConfig, ManagerMessage, OutboundState, stage};
 use crate::{
     connection::ConnectionMessage,
     metrics_effects::{RecordMetricsEffect, ResourceMeter},
-    network_effects::{CloseEffect, ConnectEffect, ConnectError, ListenEffect},
+    network_effects::{CloseEffect, ListenEffect},
     peer_tracking::{InMemoryPeerTracking, observed_at},
     protocol::Role,
     protocol_messages::{version_data::PeerSharing, version_number::VersionNumber},
@@ -185,14 +183,6 @@ fn virtual_children(sim: &mut Harness) {
     sim.running.use_virtual_child_stages(true);
 }
 
-fn connection_ok(peer: Peer, attempt: u64, conn_id: ConnectionId) -> ManagerMessage {
-    ManagerMessage::ConnectionResult { peer, attempt, result: Ok(conn_id) }
-}
-
-fn connection_err(peer: Peer, attempt: u64) -> ManagerMessage {
-    ManagerMessage::ConnectionResult { peer, attempt, result: Err(ConnectError::new(peer, "refused")) }
-}
-
 #[test]
 fn outbound_handshake_is_recorded_and_still_notified() {
     let mut sim = harness();
@@ -202,8 +192,7 @@ fn outbound_handshake_is_recorded_and_still_notified() {
     sim.running.enqueue_msg(
         &sim.manager,
         [
-            ManagerMessage::AddPeer(peer),
-            connection_ok(peer, 1, conn_id),
+            ManagerMessage::Dialed(peer, conn_id),
             handshake(peer, sim.connection.clone(), conn_id, Role::Initiator, true),
         ],
     );
@@ -276,8 +265,7 @@ fn remove_peer_closes_each_bearer_and_still_notifies() {
         &sim.manager,
         [
             ManagerMessage::Accepted(peer, inbound),
-            ManagerMessage::AddPeer(peer),
-            connection_ok(peer, 1, outbound),
+            ManagerMessage::Dialed(peer, outbound),
             handshake(peer, sim.connection.clone(), inbound, Role::Responder, false),
             handshake(peer, sim.extra.clone(), outbound, Role::Initiator, true),
             ManagerMessage::RemovePeer(peer),
@@ -304,8 +292,7 @@ fn bearer_death_closes_with_bearer_ended_and_a_later_death_does_not_write_again(
     sim.running.enqueue_msg(
         &sim.manager,
         [
-            ManagerMessage::AddPeer(peer),
-            connection_ok(peer, 1, conn_id),
+            ManagerMessage::Dialed(peer, conn_id),
             handshake(peer, sim.connection.clone(), conn_id, Role::Initiator, true),
             ManagerMessage::ConnectionDied(peer, conn_id, Role::Initiator),
             ManagerMessage::ConnectionDied(peer, conn_id, Role::Initiator),
@@ -319,21 +306,6 @@ fn bearer_death_closes_with_bearer_ended_and_a_later_death_does_not_write_again(
 }
 
 #[test]
-fn failed_attempt_is_recorded_once_and_still_notified() {
-    let mut sim = harness();
-    let peer = Peer::for_test(4107);
-    sim.running.override_external_effect::<ConnectEffect>(usize::MAX, move |_| {
-        OverrideResult::handled(Err(ConnectError::new(peer, "refused")))
-    });
-    sim.running.enqueue_msg(&sim.manager, [ManagerMessage::AddPeer(peer)]);
-    sim.running.run(Run::skip_and_resolve()).assert_idle();
-
-    let at = observed_at(sim.running.now());
-    assert_eq!(sim.recorder.connect_failures(), vec![(PeerCandidate::from(peer), at)]);
-    assert!(sim.recorder.established().is_empty());
-}
-
-#[test]
 fn initiator_death_before_handshake_is_recorded_once() {
     let mut sim = harness();
     virtual_children(&mut sim);
@@ -342,8 +314,7 @@ fn initiator_death_before_handshake_is_recorded_once() {
     sim.running.enqueue_msg(
         &sim.manager,
         [
-            ManagerMessage::AddPeer(peer),
-            connection_ok(peer, 1, conn_id),
+            ManagerMessage::Dialed(peer, conn_id),
             ManagerMessage::ConnectionDied(peer, unknown, Role::Initiator),
             ManagerMessage::ConnectionDied(peer, conn_id, Role::Initiator),
         ],
@@ -365,8 +336,7 @@ fn rejected_outbound_duplicate_death_does_not_fail_the_live_connection() {
     sim.running.enqueue_msg(
         &sim.manager,
         [
-            ManagerMessage::AddPeer(peer),
-            connection_ok(peer, 1, live),
+            ManagerMessage::Dialed(peer, live),
             handshake(peer, sim.connection.clone(), live, Role::Initiator, true),
             handshake(peer, sim.extra.clone(), extra_id, Role::Initiator, true),
             ManagerMessage::ConnectionDied(peer, extra_id, Role::Initiator),
@@ -429,90 +399,8 @@ fn inbound_death_before_handshake_writes_nothing() {
     assert!(sim.recorder.connect_failures().is_empty());
 }
 
-/// `RemovePeer` while a dial is in flight, then `AddPeer`. The old connect result is not the new dial.
-#[test]
-fn a_cleared_dial_is_not_failed_by_its_old_result() {
-    let mut sim = harness();
-    virtual_children(&mut sim);
-    let peer = Peer::for_test(4301);
-    let (old_id, new_id) = ids();
-
-    sim.running.enqueue_msg(
-        &sim.manager,
-        [
-            ManagerMessage::AddPeer(peer),
-            ManagerMessage::RemovePeer(peer),
-            ManagerMessage::AddPeer(peer),
-            connection_err(peer, 1),
-            connection_ok(peer, 1, old_id),
-            handshake(peer, sim.extra.clone(), old_id, Role::Initiator, true),
-        ],
-    );
-    sim.running.run(Run::skip_and_resolve()).assert_idle();
-
-    assert!(sim.recorder.connect_failures().is_empty(), "the old dial writes no failure");
-    assert!(sim.recorder.established().is_empty(), "the old socket is not the live outbound");
-    assert!(sim.recorder.closed().is_empty());
-    let state = sim.running.get_state(&sim.manager).expect("manager idle");
-    match &state.peers[&peer].outbound {
-        OutboundState::Scheduled { attempt: 2, conn_id: None } => {}
-        other => panic!("new attempt was touched: {other:?}"),
-    }
-
-    sim.running.enqueue_msg(
-        &sim.manager,
-        [connection_ok(peer, 2, new_id), handshake(peer, sim.connection.clone(), new_id, Role::Initiator, true)],
-    );
-    sim.running.run(Run::skip_and_resolve()).assert_idle();
-
-    assert_eq!(sim.recorder.established().len(), 1);
-    assert_eq!(sim.recorder.established()[0].0.conn_id, new_id);
-    assert!(sim.recorder.connect_failures().is_empty());
-}
-
-/// The socket id was known, then `RemovePeer` dropped it. A later death or handshake is not the next dial.
-#[test]
-fn a_dropped_socket_death_does_not_fail_the_next_dial() {
-    let mut sim = harness();
-    virtual_children(&mut sim);
-    let peer = Peer::for_test(4302);
-    let (old_id, new_id) = ids();
-
-    sim.running.enqueue_msg(
-        &sim.manager,
-        [
-            ManagerMessage::AddPeer(peer),
-            connection_ok(peer, 1, old_id),
-            ManagerMessage::RemovePeer(peer),
-            ManagerMessage::AddPeer(peer),
-            ManagerMessage::ConnectionDied(peer, old_id, Role::Initiator),
-            handshake(peer, sim.extra.clone(), old_id, Role::Initiator, true),
-        ],
-    );
-    sim.running.run(Run::skip_and_resolve()).assert_idle();
-
-    assert!(sim.recorder.connect_failures().is_empty());
-    assert!(sim.recorder.established().is_empty());
-    assert!(sim.recorder.closed().is_empty());
-    let state = sim.running.get_state(&sim.manager).expect("manager idle");
-    match &state.peers[&peer].outbound {
-        OutboundState::Scheduled { attempt: 2, conn_id: None } => {}
-        other => panic!("new attempt was touched: {other:?}"),
-    }
-
-    sim.running.enqueue_msg(
-        &sim.manager,
-        [connection_ok(peer, 2, new_id), handshake(peer, sim.connection.clone(), new_id, Role::Initiator, true)],
-    );
-    sim.running.run(Run::skip_and_resolve()).assert_idle();
-
-    assert_eq!(sim.recorder.connect_failures().len(), 0);
-    assert_eq!(sim.recorder.established().len(), 1);
-    assert_eq!(sim.recorder.established()[0].0.conn_id, new_id);
-}
-
-/// A replaced inbound dies after the outbound slot has moved.
-/// That death is not a failed dial, and it does not drop the inbound that replaced it.
+/// A replaced inbound dies after the outbound bearer has ended.
+/// That death is not a connect failure, and it does not drop the inbound that replaced it.
 #[test]
 fn replaced_inbound_death_after_the_outbound_slot_moves_is_not_a_failed_dial() {
     let mut sim = harness();
@@ -528,13 +416,11 @@ fn replaced_inbound_death_after_the_outbound_slot_moves_is_not_a_failed_dial() {
         [
             ManagerMessage::Accepted(peer, inbound),
             handshake(peer, sim.connection.clone(), inbound, Role::Responder, false),
-            ManagerMessage::AddPeer(peer),
-            connection_ok(peer, 1, live),
+            ManagerMessage::Dialed(peer, live),
             handshake(peer, live_stage, live, Role::Initiator, true),
             ManagerMessage::Accepted(peer, replaced_by),
             handshake(peer, sim.extra.clone(), replaced_by, Role::Responder, false),
             ManagerMessage::ConnectionDied(peer, live, Role::Initiator),
-            ManagerMessage::AddPeer(peer),
             ManagerMessage::ConnectionDied(peer, inbound, Role::Responder),
         ],
     );
@@ -556,14 +442,11 @@ fn replaced_inbound_death_after_the_outbound_slot_moves_is_not_a_failed_dial() {
 
     let state = sim.running.get_state(&sim.manager).expect("manager idle");
     assert_eq!(state.peers[&peer].inbound, Some(replaced_by));
-    match &state.peers[&peer].outbound {
-        OutboundState::Scheduled { attempt: 2, conn_id: None } => {}
-        other => panic!("new attempt was touched: {other:?}"),
-    }
+    assert_eq!(state.peers[&peer].outbound, OutboundState::None);
 
     sim.running.enqueue_msg(
         &sim.manager,
-        [connection_ok(peer, 2, renewed), handshake(peer, renewed_stage, renewed, Role::Initiator, true)],
+        [ManagerMessage::Dialed(peer, renewed), handshake(peer, renewed_stage, renewed, Role::Initiator, true)],
     );
     sim.running.run(Run::skip_and_resolve()).assert_idle();
 
@@ -736,8 +619,7 @@ fn connection_counts_follow_live_connections() {
             ManagerMessage::Accepted(inbound_peer, inbound_id),
             handshake(inbound_peer, sim.connection.clone(), inbound_id, Role::Responder, false),
             // Full-duplex outbound connection.
-            ManagerMessage::AddPeer(outbound_peer),
-            connection_ok(outbound_peer, 1, outbound_id),
+            ManagerMessage::Dialed(outbound_peer, outbound_id),
             ManagerMessage::HandshakeComplete {
                 peer: outbound_peer,
                 stage: sim.extra.clone(),
@@ -841,15 +723,14 @@ fn a_handover_into_an_occupied_slot_is_refused() {
     virtual_children(&mut sim);
     let dialing = Peer::for_test(4402);
     let connected = Peer::for_test(4403);
-    let ids = id_n(3);
-    let (refused_dial, live, refused_live) = (ids[0], ids[1], ids[2]);
+    let ids = id_n(4);
+    let (handshaking, refused_dial, live, refused_live) = (ids[0], ids[1], ids[2], ids[3]);
     sim.running.enqueue_msg(
         &sim.manager,
         [
-            ManagerMessage::AddPeer(dialing),
+            ManagerMessage::Dialed(dialing, handshaking),
             ManagerMessage::Dialed(dialing, refused_dial),
-            ManagerMessage::AddPeer(connected),
-            connection_ok(connected, 2, live),
+            ManagerMessage::Dialed(connected, live),
             handshake(connected, sim.connection.clone(), live, Role::Initiator, true),
             ManagerMessage::Dialed(connected, refused_live),
         ],
@@ -861,13 +742,11 @@ fn a_handover_into_an_occupied_slot_is_refused() {
     assert_eq!(sim.recorder.established().len(), 1);
     assert_eq!(sim.recorder.established()[0].0.conn_id, live);
     let state = sim.running.get_state(&sim.manager).expect("manager idle");
-    assert!(state.pending.is_empty());
+    assert!(state.pending.contains_key(&handshaking));
+    assert!(!state.pending.contains_key(&refused_dial));
     assert!(!state.connections.contains_key(&refused_dial));
     assert!(!state.connections.contains_key(&refused_live));
-    match &state.peers[&dialing].outbound {
-        OutboundState::Scheduled { attempt: 1, conn_id: None } => {}
-        other => panic!("the dial slot was replaced: {other:?}"),
-    }
+    assert_eq!(state.peers[&dialing].outbound, OutboundState::Handshaking { conn_id: handshaking });
     assert_eq!(state.peers[&connected].outbound, OutboundState::Connected { conn_id: live });
 }
 

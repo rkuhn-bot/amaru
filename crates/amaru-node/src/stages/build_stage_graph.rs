@@ -123,7 +123,6 @@ pub fn build_stage_graph(
             config.target_downstream_peers,
             config.peer_removal_cooldown,
         )
-        .with_connection_timeout(manager_config.connection_timeout)
         .with_static_candidates(static_peers.clone()),
     );
 
@@ -264,7 +263,10 @@ pub fn build_stage_graph(
         .without_state();
     let _dialer = stage_graph.wire_up(
         dialer,
-        amaru_protocols::dialer::Dialer::new(manager_config.connection_timeout, manager_stage.clone()),
+        amaru_protocols::dialer::Dialer::new(
+            amaru_protocols::dialer::DEFAULT_CONNECTION_TIMEOUT,
+            manager_stage.clone(),
+        ),
     );
     NodeStages { manager_stage, mempool_stage, forge_stage }
 }
