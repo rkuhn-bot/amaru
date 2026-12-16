@@ -128,6 +128,13 @@ impl PeerPerformance {
         self.note_activity(candidate, at);
     }
 
+    /// Forget the candidate a dial of `peer` was for.
+    ///
+    /// A dropped dial never opens a bearer, so the close path does not remove the entry.
+    pub fn forget_dial(&mut self, peer: Peer) {
+        self.dial_sources.remove(&peer);
+    }
+
     /// Canonical origin: static, then shared, then snapshot, then ledger.
     pub fn canonical_source(&self, peer: &PeerCandidate) -> Option<PeerSource> {
         self.pool_source(peer)

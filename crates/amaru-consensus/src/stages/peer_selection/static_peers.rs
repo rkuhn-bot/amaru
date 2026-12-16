@@ -158,19 +158,16 @@ impl PeerSelection {
 
     /// A configured hostname no longer resolves to this socket.
     ///
-    /// An in-flight dial is cancelled. A live bearer is lowered to [`MiniProtocolUse::None`]
-    /// and left in place, so the cold path disconnects it once the connection reports that
-    /// use. The name binding is dropped either way.
+    /// An in-flight dial with no socket yet is cancelled. A socket the dialer already
+    /// opened, and a live bearer, are lowered to [`MiniProtocolUse::None`] and left in
+    /// place, so the cold path disconnects them once the connection reports that use.
+    /// The name binding is dropped either way.
     pub(super) async fn retire_replaced_static(&mut self, peer: Peer, eff: &Effects<PeerSelectionMsg>) {
         self.dial_holdoff.remove(&PeerCandidate::from(peer));
-        self.carried_dial.remove(&peer);
         self.unbind_peer(&peer);
         let inbound = self.inbound_peers.remove(&peer);
         let outbound = self.outbound_peers.remove(&peer);
         eff.send(&self.manager, ManagerMessage::ForgetStatic(peer)).await;
-        if matches!(outbound, Some(OutboundIntent::Dialing { .. })) {
-            eff.send(&self.dialer, amaru_protocols::dialer::DialerMsg::Cancel(peer)).await;
-        }
         let now = eff.clock().await;
         if let Some(mut bearer) = inbound {
             lower_to_none(&mut bearer, now);
@@ -181,19 +178,40 @@ impl PeerSelection {
             .await;
             self.inbound_peers.insert(peer, bearer);
         }
-        if let Some(OutboundIntent::Connected(mut bearer)) = outbound {
-            lower_to_none(&mut bearer, now);
-            eff.send(
-                &self.manager,
-                ManagerMessage::SetLocalUse { peer, conn_id: bearer.id, local_use: MiniProtocolUse::None },
-            )
-            .await;
-            self.outbound_peers.insert(peer, OutboundIntent::Connected(bearer));
+        match outbound {
+            Some(OutboundIntent::Dialing { conn: None, .. }) => {
+                eff.send(&self.dialer, amaru_protocols::dialer::DialerMsg::Cancel(peer)).await;
+            }
+            Some(OutboundIntent::Dialing { id, since, candidate, conn: Some(conn_id) }) => {
+                // The dialer has handed this socket over, so Cancel does not stop it.
+                // Leave it dialling until the handshake is in the view. A Connected bearer
+                // the view does not list yet is removed as already gone, and the handshake
+                // then comes back at Diffusion.
+                eff.send(
+                    &self.manager,
+                    ManagerMessage::SetLocalUse { peer, conn_id, local_use: MiniProtocolUse::None },
+                )
+                .await;
+                self.outbound_peers.insert(peer, OutboundIntent::Dialing { id, since, candidate, conn: Some(conn_id) });
+            }
+            Some(OutboundIntent::Connected(mut bearer)) => {
+                lower_to_none(&mut bearer, now);
+                eff.send(
+                    &self.manager,
+                    ManagerMessage::SetLocalUse { peer, conn_id: bearer.id, local_use: MiniProtocolUse::None },
+                )
+                .await;
+                self.outbound_peers.insert(peer, OutboundIntent::Connected(bearer));
+            }
+            None => {}
         }
         // A duplex inbound with wanted None is otherwise eligible for promotion, which
         // would undo this close. The hold lasts until the bearer is dropped.
         let kept = self.inbound_peers.contains_key(&peer)
-            || matches!(self.outbound_peers.get(&peer), Some(OutboundIntent::Connected(_)));
+            || matches!(
+                self.outbound_peers.get(&peer),
+                Some(OutboundIntent::Connected(_)) | Some(OutboundIntent::Dialing { conn: Some(_), .. })
+            );
         if kept {
             self.demoted_until.insert(peer, now + super::RETIRED_SOCKET_HOLD);
         } else {

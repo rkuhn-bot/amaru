@@ -65,6 +65,11 @@ impl Performance {
         NoteDialEffect { origin, candidate, peer, at }
     }
 
+    /// Drop the dial source recorded for `peer`. A dropped dial never connects, so no close removes it.
+    pub fn forget_dial(peer: Peer) -> ForgetDialEffect {
+        ForgetDialEffect { peer }
+    }
+
     /// Enqueue one retention batch. The caller does not wait for the worker to finish it.
     pub fn evict_records(
         now: Instant,
@@ -207,6 +212,23 @@ impl ExternalEffectAPI for NoteDialEffect {
         self.wrap_sync({
             let perf = require_perf(&resources);
             enqueue(&perf, PerformanceOp::Peer(PeerOp::NoteDial { effect: self.as_ref().clone() }));
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ForgetDialEffect {
+    pub(crate) peer: Peer,
+}
+
+impl ExternalEffectAPI for ForgetDialEffect {
+    type Response = ();
+    const SIMULATED_DURATION: DurationDist = effect_timings::performance__effects__NoteDialEffect;
+
+    fn run(self: Box<Self>, resources: Resources) -> BoxFuture<'static, Box<dyn SendData>> {
+        self.wrap_sync({
+            let perf = require_perf(&resources);
+            enqueue(&perf, PerformanceOp::Peer(PeerOp::ForgetDial { effect: self.as_ref().clone() }));
         })
     }
 }

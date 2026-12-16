@@ -2330,6 +2330,34 @@ fn a_moved_static_name_keeps_the_old_bearer_scored_on_that_name() {
 }
 
 #[test]
+fn forgetting_a_dropped_dial_leaves_the_socket_unattributed() {
+    let host = PeerCandidate::host("relay.example".parse().unwrap(), 3001);
+    let socket_peer = Peer::for_test(3001);
+    let socket_key = PeerCandidate::from(socket_peer);
+    let mut peers = PeerPerformance::new();
+    peers.note_dial(crate::performance::PeerSource::Static, &host, socket_peer, t(0));
+    peers.forget_dial(socket_peer);
+    let at = observed(1, 0);
+    let (id, _) = conn_ids();
+    peers.record_connection_established(
+        ConnectionRecord {
+            peer: socket_peer,
+            conn_id: id,
+            direction: ConnectionDirection::Outbound,
+            full_duplex: false,
+            advertisable: true,
+            local_use: MiniProtocolUse::None,
+            remote_initiators: RemoteInitiators::default(),
+            established_at: at,
+        },
+        at,
+    );
+    peers.record_header_announcement(&socket_key, tip(1, 1), None, t(1));
+    assert!(peers.peer_covers_fragment(&socket_key, &[hash(1)]));
+    assert!(!peers.peer_covers_fragment(&host, &[hash(1)]));
+}
+
+#[test]
 fn a_static_name_does_not_add_its_resolved_socket_to_a_share_reply() {
     let host = PeerCandidate::host("relay.example".parse().unwrap(), 3001);
     let resolved = Peer::for_test(3001);

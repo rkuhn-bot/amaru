@@ -31,13 +31,14 @@ use super::{
     adoption::SyncAdoptionPace,
     effects::{
         ClearPeerAvailabilityEffect, DirectClaimantsEffect, EvictRecordsEffect, FirstAnnouncedAtEffect,
-        IsStaticPeerEffect, NoteDialEffect, OkForSharingEffect, PeerAdversarialEffect, PeerCoversFragmentEffect,
-        PruneBelowEffect, RankPeersForChurnEffect, RecordAdvertisabilityEffect, RecordBlockDeliveryEffect,
-        RecordBlockPrunedEffect, RecordBlockValidEffect, RecordBlocksRequestedEffect, RecordConnectionFailureEffect,
-        RecordFetchFailureEffect, RecordForkStartedEffect, RecordHeaderAbandonedEffect, RecordHeaderAnnouncementEffect,
-        RecordIntersectionEffect, RecordKeepaliveRttEffect, RecordPeersAskedEffect, RecordRollbackEffect,
-        RecordSyncAdoptionEffect, ScoresEffect, SelectPeersForFetchEffect, SetLedgerCandidatesEffect, ShareFlagsEffect,
-        SharedContainsEffect, SnapshotEffect, SourceCountsEffect, SyncAdoptionPaceEffect,
+        ForgetDialEffect, IsStaticPeerEffect, NoteDialEffect, OkForSharingEffect, PeerAdversarialEffect,
+        PeerCoversFragmentEffect, PruneBelowEffect, RankPeersForChurnEffect, RecordAdvertisabilityEffect,
+        RecordBlockDeliveryEffect, RecordBlockPrunedEffect, RecordBlockValidEffect, RecordBlocksRequestedEffect,
+        RecordConnectionFailureEffect, RecordFetchFailureEffect, RecordForkStartedEffect, RecordHeaderAbandonedEffect,
+        RecordHeaderAnnouncementEffect, RecordIntersectionEffect, RecordKeepaliveRttEffect, RecordPeersAskedEffect,
+        RecordRollbackEffect, RecordSyncAdoptionEffect, ScoresEffect, SelectPeersForFetchEffect,
+        SetLedgerCandidatesEffect, ShareFlagsEffect, SharedContainsEffect, SnapshotEffect, SourceCountsEffect,
+        SyncAdoptionPaceEffect,
     },
     header::{HeaderPerformance, HeaderTelemetry},
     peers::{PeerPerformance, ShareCandidate},
@@ -144,6 +145,9 @@ pub(crate) enum PeerOp {
     },
     NoteDial {
         effect: NoteDialEffect,
+    },
+    ForgetDial {
+        effect: ForgetDialEffect,
     },
     SharedContains {
         effect: SharedContainsEffect,
@@ -363,6 +367,9 @@ fn dispatch_peer(peers: &mut PeerPerformance, headers: &mut HeaderPerformance, o
         }
         PeerOp::NoteDial { effect } => {
             peers.note_dial(effect.origin, &effect.candidate, effect.peer, effect.at);
+        }
+        PeerOp::ForgetDial { effect } => {
+            peers.forget_dial(effect.peer);
         }
         PeerOp::SharedContains { effect, reply } => {
             let result = peers.shared_contains(&effect.peer);
