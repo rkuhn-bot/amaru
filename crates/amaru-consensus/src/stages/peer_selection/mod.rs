@@ -34,7 +34,7 @@ use std::{
 
 use amaru_kernel::{BlockHeight, Peer, PeerCandidate};
 use amaru_observability::{CarriedHeader, Instrument, TraceContext, debug, debug_span, info, trace, warn};
-use amaru_ouroboros::{ConnectionDirection, ConnectionId, ObservedAt};
+use amaru_ouroboros::{ConnectionDirection, ConnectionId, LookupClass, ObservedAt};
 use amaru_protocols::{
     connection::MiniProtocolUse,
     dialer::DialerMsg,
@@ -296,6 +296,10 @@ pub struct PeerSelection {
     next_evict_at: Option<Instant>,
     /// Configured `--peer` addresses. They are dialled outside [`Self::target_upstream_peers`].
     static_candidates: BTreeSet<PeerCandidate>,
+    /// Stage that schedules the next static lookup. The timer lives there.
+    resolver_monitor: StageRef<crate::stages::resolver_reload::ResolverReloadMsg>,
+    /// Static names whose next lookup is already scheduled on `resolver_monitor`.
+    static_monitored: BTreeSet<PeerCandidate>,
 }
 
 impl PartialEq for PeerSelection {
@@ -322,6 +326,8 @@ impl PartialEq for PeerSelection {
             && self.next_sweep_at == other.next_sweep_at
             && self.next_evict_at == other.next_evict_at
             && self.static_candidates == other.static_candidates
+            && self.resolver_monitor == other.resolver_monitor
+            && self.static_monitored == other.static_monitored
     }
 }
 
@@ -392,7 +398,18 @@ impl PeerSelection {
             next_sweep_at: None,
             next_evict_at: None,
             static_candidates: BTreeSet::new(),
+            resolver_monitor: StageRef::blackhole(),
+            static_monitored: BTreeSet::new(),
         }
+    }
+
+    /// Static re-resolution is scheduled on `monitor`.
+    pub fn with_resolver_monitor(
+        mut self,
+        monitor: StageRef<crate::stages::resolver_reload::ResolverReloadMsg>,
+    ) -> Self {
+        self.resolver_monitor = monitor;
+        self
     }
 
     /// Configured peers that stay connected outside the upstream cap.
@@ -1838,10 +1855,31 @@ pub async fn stage(mut state: PeerSelection, msg: PeerSelectionMsg, eff: Effects
                 info!(protocols::peer_selection::peer::ADD_SKIPPED, peer, reason = "already_added");
             }
         }
-        PeerSelectionMsg::Resolved(ResolvePeerCandidateResult { candidate, origin, peer }) => {
+        PeerSelectionMsg::Resolved(ResolvePeerCandidateResult { candidate, origin, peer, failure, recheck_after }) => {
             state.pending_resolve.remove(&candidate);
             let now = eff.clock().await;
+            if let Some(wait) = recheck_after {
+                state.static_monitored.insert(candidate.clone());
+                eff.external(crate::performance::NoteValidUntilEffect::new(candidate.clone(), now + wait)).await;
+                if !state.resolver_monitor.is_blackhole() {
+                    eff.send(
+                        &state.resolver_monitor,
+                        crate::stages::resolver_reload::ResolverReloadMsg::Arm {
+                            candidate: candidate.clone(),
+                            after: wait,
+                        },
+                    )
+                    .await;
+                }
+            }
             let Some(peer) = peer else {
+                if origin == crate::performance::PeerSource::Static
+                    && failure == Some(LookupClass::NoData)
+                    && let Some(previous) = state.bound.remove(&candidate)
+                    && !state.is_static_peer(&previous, &eff).await
+                {
+                    state.retire_replaced_static(previous, &eff).await;
+                }
                 eff.external(NoteResolveFailureEffect::new(candidate, now)).await;
                 let mut budget = state.budget();
                 state.regulate_peers(now, &eff, &mut budget).await;

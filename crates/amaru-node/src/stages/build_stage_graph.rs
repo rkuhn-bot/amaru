@@ -106,6 +106,8 @@ pub fn build_stage_graph(
     let dialer = stage_graph.stage_with_mailbox_size("dialer", dialer::stage, peer_mailbox);
     let peer_selection = stage_graph.stage_with_mailbox_size("peer_selection", peer_selection::stage, peer_mailbox);
     let peer_selection_ref = peer_selection.sender();
+    let resolver_reload = stage_graph.stage("resolver_reload", resolver_reload::stage);
+    let resolver_reload_ref = resolver_reload.sender();
 
     // Candidate sources + peer-mix are installed only on Performance construction
     // (`register_resources` → `with_peer_sources`).
@@ -124,7 +126,8 @@ pub fn build_stage_graph(
             config.target_downstream_peers,
             config.peer_removal_cooldown,
         )
-        .with_static_candidates(static_peers.clone()),
+        .with_static_candidates(static_peers.clone())
+        .with_resolver_monitor(resolver_reload_ref.clone()),
     );
 
     let track_peers = stage_graph.stage("track_peers", track_peers::stage);
@@ -238,7 +241,7 @@ pub fn build_stage_graph(
 
     let track_peers_wired = stage_graph.wire_up(
         track_peers,
-        TrackPeers::new(era_history.clone(), peer_selection_ref, select_chain_input, max_peer_lead),
+        TrackPeers::new(era_history.clone(), peer_selection_ref.clone(), select_chain_input, max_peer_lead),
     );
     let track_peers_input = track_peers_wired.contramap(TrackPeersMsg::FromUpstream);
 
@@ -269,9 +272,7 @@ pub fn build_stage_graph(
             manager_stage.clone(),
         ),
     );
-    let resolver_reload = stage_graph.stage("resolver_reload", resolver_reload::stage);
-    let resolver_reload_ref = resolver_reload.sender();
-    let resolver_reload = stage_graph.wire_up(resolver_reload, ResolverReload::default());
+    let resolver_reload = stage_graph.wire_up(resolver_reload, ResolverReload::watching(peer_selection_ref.clone()));
     #[expect(clippy::expect_used)]
     stage_graph.preload(&resolver_reload, [ResolverReloadMsg::Start]).expect("resolver reload must be scheduled");
 

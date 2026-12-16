@@ -240,6 +240,9 @@ impl PeerSelection {
             match step {
                 StaticStep::Wait => {}
                 StaticStep::Resolve => {
+                    if self.static_monitored.contains(&candidate) {
+                        continue;
+                    }
                     if self.pending_resolve.insert(candidate.clone()) {
                         eff.detach(
                             ResolvePeerCandidate::new(candidate, PeerSource::Static),
