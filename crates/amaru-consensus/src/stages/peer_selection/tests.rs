@@ -43,7 +43,7 @@ fn peer_view(
     PeerView {
         generation,
         connections,
-        connect_failures,
+        connect_failures: connect_failures.into_iter().map(|(peer, at)| (PeerCandidate::from(peer), at)).collect(),
         closes: BTreeMap::new(),
         uninteresting: Vec::new(),
         idle_closes: Vec::new(),
@@ -55,7 +55,7 @@ struct ViewConn(ViewConnection);
 impl ViewConn {
     fn new(peer: Peer, conn_id: ConnectionId, direction: ConnectionDirection, local_use: MiniProtocolUse) -> Self {
         Self(ViewConnection {
-            peer,
+            peer: PeerCandidate::from(peer),
             conn_id,
             direction,
             full_duplex: direction == ConnectionDirection::Inbound,
@@ -319,7 +319,7 @@ fn an_idle_close_of_a_resolved_static_socket_is_two_seconds() {
     prep.state.target_upstream_peers = 0;
     far_deadlines(&mut prep.state);
     let mut view = peer_view(1, Vec::new(), BTreeMap::new());
-    view.idle_closes = vec![peer];
+    view.idle_closes = vec![PeerCandidate::from(peer)];
     prep.scripted_view = Some(view);
 
     let (running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Tick);
@@ -511,7 +511,7 @@ fn connect_and_close_between_ticks_resolves_on_the_next_round() {
     let view = peers.query_peer_view(0).expect("establish and close move the generation");
     assert!(view.connections.is_empty(), "the bearer is already gone");
     assert_eq!(
-        view.closes.get(&gone).copied(),
+        view.closes.get(&PeerCandidate::from(gone)).copied(),
         Some(DialOutcome::Closed { at, reason: CloseReason::BearerEnded, conn_id, uninteresting: false })
     );
 
@@ -540,7 +540,10 @@ fn an_uninteresting_close_while_dialing_holds_a_static_peer() {
     let at = ObservedAt::new(Duration::from_secs(SIM_INITIAL_CLOCK_SECS), start_in_era().relative_time);
     let conn_id = ConnectionId::initial();
     let mut closes = BTreeMap::new();
-    closes.insert(gone, DialOutcome::Closed { at, reason: CloseReason::BearerEnded, conn_id, uninteresting: true });
+    closes.insert(
+        PeerCandidate::from(gone),
+        DialOutcome::Closed { at, reason: CloseReason::BearerEnded, conn_id, uninteresting: true },
+    );
     let view = PeerView {
         generation: 1,
         connections: Vec::new(),
@@ -576,7 +579,10 @@ fn an_uninteresting_close_after_adopt_holds_a_static_peer() {
     let at = ObservedAt::new(Duration::from_secs(SIM_INITIAL_CLOCK_SECS), start_in_era().relative_time);
     let conn_id = ConnectionId::initial();
     let mut closes = BTreeMap::new();
-    closes.insert(gone, DialOutcome::Closed { at, reason: CloseReason::BearerEnded, conn_id, uninteresting: true });
+    closes.insert(
+        PeerCandidate::from(gone),
+        DialOutcome::Closed { at, reason: CloseReason::BearerEnded, conn_id, uninteresting: true },
+    );
     let view = PeerView {
         generation: 1,
         connections: Vec::new(),
@@ -676,9 +682,11 @@ fn a_round_sends_at_most_upstream_plus_downstream_commands() {
         prep.state.cooldowns.cooldown_until.insert(peer, sim_t0() + Duration::from_secs(60));
         connections.push(view_conn(peer, conn_id, ConnectionDirection::Inbound, MiniProtocolUse::None));
     }
-    let peers: Vec<Peer> = connections.iter().map(|conn| conn.peer).collect();
+    let peers: Vec<Peer> = connections.iter().map(|conn| conn.peer.as_peer().expect("socket")).collect();
     for conn in &connections {
-        prep.state.inbound_peers.insert(conn.peer, DesiredBearer::adopt(conn, MiniProtocolUse::None));
+        prep.state
+            .inbound_peers
+            .insert(conn.peer.as_peer().expect("socket"), DesiredBearer::adopt(conn, MiniProtocolUse::None));
     }
     prep.scripted_view = Some(peer_view(1, connections, BTreeMap::new()));
 
@@ -762,8 +770,8 @@ fn a_due_eviction_deadline_enqueues_one_batch() {
         })
         .collect::<Vec<_>>();
     assert_eq!(effects.len(), 1);
-    assert!(effects[0].protected_peers.contains(&banned));
-    assert!(effects[0].protected_peers.contains(&dialing));
+    assert!(effects[0].protected_peers.contains(&PeerCandidate::from(banned)));
+    assert!(effects[0].protected_peers.contains(&PeerCandidate::from(dialing)));
     assert!(effects[0].protected_candidates.contains(&PeerCandidate::from(dialing)));
     assert_eq!(ps_state(&running).next_evict_at, Some(sim_t0() + EVICTION_INTERVAL));
 }
@@ -950,7 +958,7 @@ fn an_idle_close_holds_a_static_peer_for_two_seconds() {
     prep.state.target_upstream_peers = 1;
     far_deadlines(&mut prep.state);
     let mut view = peer_view(1, Vec::new(), BTreeMap::new());
-    view.idle_closes = vec![peer];
+    view.idle_closes = vec![PeerCandidate::from(peer)];
     prep.scripted_view = Some(view);
 
     let (running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Tick);
@@ -1207,7 +1215,7 @@ fn an_idle_close_holds_off_a_name_that_resolves_to_that_peer() {
     prep.ledger_write = Some(BTreeSet::from([name.clone()]));
     prep.resolve.insert(name.clone(), BTreeSet::from([peer]));
     let mut view = peer_view(1, Vec::new(), BTreeMap::new());
-    view.idle_closes = vec![peer];
+    view.idle_closes = vec![PeerCandidate::from(peer)];
     prep.scripted_view = Some(view);
 
     let (running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Tick);
@@ -1266,7 +1274,7 @@ fn a_repeated_close_leaves_the_refill_dial_in_flight() {
     let at = ObservedAt::new(Duration::from_secs(SIM_INITIAL_CLOCK_SECS), start_in_era().relative_time);
     let mut closes = BTreeMap::new();
     closes.insert(
-        peer,
+        PeerCandidate::from(peer),
         DialOutcome::Closed {
             at,
             reason: CloseReason::BearerEnded,
@@ -1387,7 +1395,10 @@ fn an_uninteresting_inbound_close_holds_the_peer_off() {
     let conn_id = ConnectionId::initial();
     let at = ObservedAt::new(Duration::from_secs(SIM_INITIAL_CLOCK_SECS), start_in_era().relative_time);
     let mut closes = BTreeMap::new();
-    closes.insert(peer, DialOutcome::Closed { at, reason: CloseReason::BearerEnded, conn_id, uninteresting: true });
+    closes.insert(
+        PeerCandidate::from(peer),
+        DialOutcome::Closed { at, reason: CloseReason::BearerEnded, conn_id, uninteresting: true },
+    );
     let view = PeerView {
         generation: 1,
         connections: Vec::new(),
