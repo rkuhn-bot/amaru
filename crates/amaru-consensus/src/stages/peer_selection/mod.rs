@@ -77,6 +77,20 @@ pub(crate) const UNINTERESTING_RETRY: Duration = Duration::from_secs(120);
 /// A configured peer also waits this long after any close, so the same round does not redial it.
 /// Starting a dial or adopting it does not set this hold-off. An ordinary close of a dynamic peer clears it.
 const DIAL_HOLDOFF: Duration = Duration::from_secs(2);
+/// A peer that is not configured is not dialled again after this many failed dials.
+const DIAL_FORGET_AFTER: u32 = 5;
+
+/// Backoff after a dial whose every address failed.
+///
+/// `5 · 2^min(n−1, 5)` seconds, then a ±2s offset taken from `seed`. The first failure
+/// waits about five seconds. The sixth and later wait about 160 seconds.
+fn failed_dial_hold(failures: u32, seed: [u8; 32]) -> Duration {
+    let exp = u32::min(failures.saturating_sub(1), 5);
+    let base_ms = 5_000u64.saturating_mul(1u64 << exp);
+    let draw = u64::from(u16::from_le_bytes([seed[0], seed[1]])) % 4_001;
+    let signed = draw as i64 - 2_000;
+    Duration::from_millis((base_ms as i64 + signed).max(0) as u64)
+}
 /// Upper bound on how often the timeout fires when nothing is due sooner.
 const TICK_INTERVAL: Duration = Duration::from_secs(1);
 /// Resend `Disconnect` after this many full rounds since the last send.
@@ -161,11 +175,12 @@ impl SendBudget {
         dialer: &StageRef<DialerMsg>,
         id: amaru_protocols::dialer::DialId,
         peer: Peer,
+        alternatives: Vec<Peer>,
     ) -> bool {
         if self.left == 0 {
             return false;
         }
-        eff.send(dialer, DialerMsg::Dial { id, peer }).await;
+        eff.send(dialer, DialerMsg::Dial { id, peer, alternatives }).await;
         self.left -= 1;
         true
     }
@@ -330,6 +345,27 @@ pub struct PeerSelection {
     resolver_monitor: StageRef<crate::stages::resolver_reload::ResolverReloadMsg>,
     /// Static names whose next lookup is already scheduled on `resolver_monitor`.
     static_monitored: BTreeSet<PeerCandidate>,
+    /// Failed dials of a peer. A success clears the count. Five failures forget a peer that
+    /// is not configured.
+    #[serde(default)]
+    dial_failures: BTreeMap<Peer, u32>,
+    /// Peers that failed five dials and are not configured. Selection does not dial them again.
+    #[serde(default)]
+    forgotten: BTreeSet<Peer>,
+    /// How many addresses a dial was given. The lost-dial deadline scales with this.
+    /// One when the dial was built before the count was stored.
+    #[serde(default)]
+    dial_widths: BTreeMap<amaru_protocols::dialer::DialId, u32>,
+    /// Every address handed to the dialer for one attempt, including ones not started yet.
+    ///
+    /// `outbound_peers` only records the head. An address that is still queued on another
+    /// dial is here, so a forgotten head does not take it.
+    #[serde(default)]
+    dial_addresses: BTreeMap<amaru_protocols::dialer::DialId, BTreeSet<Peer>>,
+    /// A claim whose intent is gone. The dialer may still be connecting, so the addresses
+    /// stay taken until this time. A report before then releases the claim itself.
+    #[serde(default)]
+    dial_release_after: BTreeMap<amaru_protocols::dialer::DialId, Instant>,
 }
 
 impl PartialEq for PeerSelection {
@@ -358,6 +394,11 @@ impl PartialEq for PeerSelection {
             && self.resolver_monitor == other.resolver_monitor
             && self.static_monitored == other.static_monitored
             && self.next_dial_id == other.next_dial_id
+            && self.dial_failures == other.dial_failures
+            && self.forgotten == other.forgotten
+            && self.dial_widths == other.dial_widths
+            && self.dial_addresses == other.dial_addresses
+            && self.dial_release_after == other.dial_release_after
     }
 }
 
@@ -432,6 +473,11 @@ impl PeerSelection {
             resolver_monitor: StageRef::blackhole(),
             static_monitored: BTreeSet::new(),
             next_dial_id: 1,
+            dial_failures: BTreeMap::new(),
+            forgotten: BTreeSet::new(),
+            dial_widths: BTreeMap::new(),
+            dial_addresses: BTreeMap::new(),
+            dial_release_after: BTreeMap::new(),
         }
     }
 
@@ -492,6 +538,11 @@ impl PeerSelection {
                 is_static
             );
             if dialing {
+                if let Some(OutboundIntent::Dialing { id, .. }) = self.outbound_peers.get(&peer) {
+                    let id = *id;
+                    // Cancel does not stop a connect that has already started.
+                    self.defer_claim_release(id, now);
+                }
                 self.outbound_peers.remove(&peer);
                 self.unbind_peer(&peer);
                 self.demoted_until.remove(&peer);
@@ -510,6 +561,48 @@ impl PeerSelection {
         self.bound.retain(|_, bound| bound != peer);
     }
 
+    /// Remember every address this attempt may connect, so another dial leaves them alone.
+    fn claim_dial(&mut self, id: amaru_protocols::dialer::DialId, head: Peer, alternatives: &[Peer]) {
+        let mut addrs = BTreeSet::from([head]);
+        addrs.extend(alternatives.iter().copied());
+        self.dial_addresses.insert(id, addrs);
+    }
+
+    /// `addr` is a dial head, or an address a dial still has queued.
+    fn address_claimed(&self, addr: Peer) -> bool {
+        self.outbound_peers.contains_key(&addr) || self.dial_addresses.values().any(|addrs| addrs.contains(&addr))
+    }
+
+    fn release_dial(&mut self, id: amaru_protocols::dialer::DialId) {
+        self.dial_addresses.remove(&id);
+        self.dial_release_after.remove(&id);
+    }
+
+    /// The intent is gone and Cancel has been sent. Keep the addresses until the dialer
+    /// reports. The hold-off that wakes the next round is as long as a connect, so a
+    /// worker that started as the cancel was sent is still connecting when that round
+    /// dials. The backstop waits out the hold-off and one more connect timeout.
+    fn defer_claim_release(&mut self, id: amaru_protocols::dialer::DialId, now: Instant) {
+        if self.dial_addresses.contains_key(&id) {
+            self.dial_release_after.insert(id, now + DIAL_HOLDOFF + self.connection_timeout);
+        }
+    }
+
+    fn release_deferred_claims(&mut self, now: Instant) {
+        let due: Vec<_> = self.dial_release_after.iter().filter(|(_, at)| **at <= now).map(|(id, _)| *id).collect();
+        for id in due {
+            let live = self
+                .outbound_peers
+                .values()
+                .any(|intent| matches!(intent, OutboundIntent::Dialing { id: dial_id, .. } if *dial_id == id));
+            if live {
+                continue;
+            }
+            self.dial_release_after.remove(&id);
+            self.dial_addresses.remove(&id);
+        }
+    }
+
     async fn start_dial(
         &mut self,
         candidate: PeerCandidate,
@@ -520,11 +613,33 @@ impl PeerSelection {
         budget: &mut SendBudget,
     ) -> bool {
         // The dialer stores only the peer. Selection keeps the candidate an open connect
-        // was made for.
+        // was made for. A forgotten head is skipped so a later address is still tried.
+        let listed = eff.external(QueryAlternativesEffect::new(candidate.clone())).await.alternatives;
+        let addrs: Vec<Peer> = listed.into_iter().map(|(_, addr)| addr).collect();
+        // The caller picked `peer`. Skip it when it is forgotten or another dial still
+        // holds it, and take the next address that is free. A claimed peer must not
+        // stop the caller from dialling its other peers.
+        let requested = peer;
+        let peer = if !self.forgotten.contains(&requested) && !self.address_claimed(requested) {
+            requested
+        } else if let Some(addr) =
+            addrs.iter().copied().find(|addr| !self.forgotten.contains(addr) && !self.address_claimed(*addr))
+        {
+            addr
+        } else {
+            // No free address. Holding this name must not stop the caller's later peers.
+            self.hold_dial_many(requested, std::iter::once(candidate), now, DIAL_HOLDOFF);
+            return true;
+        };
+        let alternatives: Vec<Peer> = addrs
+            .into_iter()
+            .filter(|addr| *addr != peer && !self.forgotten.contains(addr) && !self.address_claimed(*addr))
+            .collect();
+        let width = u32::try_from(alternatives.len().saturating_add(1)).unwrap_or(u32::MAX);
         let recorded = candidate.clone();
         let dialer = self.dialer.clone();
         let id = self.mint_dial_id();
-        if !budget.send_dial(eff, &dialer, id, peer).await {
+        if !budget.send_dial(eff, &dialer, id, peer, alternatives.clone()).await {
             return false;
         }
         eff.external(Performance::note_dial(origin, candidate.clone(), PeerCandidate::from(peer), now)).await;
@@ -532,8 +647,16 @@ impl PeerSelection {
             self.bound.insert(candidate.clone(), peer);
         }
         info!(protocols::peer_selection::peer::ADDED, peer, candidate = recorded.clone(), was_banned = false);
+        self.dial_widths.insert(id, width);
+        self.claim_dial(id, peer, &alternatives);
         self.outbound_peers.insert(peer, OutboundIntent::Dialing { id, since: now, candidate: recorded, conn: None });
         true
+    }
+
+    /// Lost-dial budget for one dial. Each address gets the connect timeout, then the grace.
+    fn dial_lost_after_for(&self, id: amaru_protocols::dialer::DialId) -> Duration {
+        let width = self.dial_widths.get(&id).copied().unwrap_or(1).max(1);
+        self.connection_timeout.saturating_mul(width - 1) + self.dial_lost_after()
     }
 
     fn mint_dial_id(&mut self) -> amaru_protocols::dialer::DialId {
@@ -556,24 +679,62 @@ impl PeerSelection {
     ) {
         use amaru_protocols::dialer::DialReport;
         let (id, established) = match report {
-            DialReport::Established { id, conn_id } => (id, Some(conn_id)),
+            DialReport::Established { id, peer, conn_id } => (id, Some((peer, conn_id))),
             DialReport::Failed { id } => (id, None),
             DialReport::Dropped { id } => {
+                self.release_dial(id);
                 if let Some(peer) = self.peer_for_dial(id) {
-                    self.outbound_peers.remove(&peer);
+                    let candidate = match self.outbound_peers.remove(&peer) {
+                        Some(OutboundIntent::Dialing { candidate, .. }) => Some(candidate),
+                        Some(other) => {
+                            self.outbound_peers.insert(peer, other);
+                            None
+                        }
+                        None => None,
+                    };
                     // An inbound still covers the name. Otherwise the binding would keep the
                     // hostname out of later dials after this attempt is gone.
                     if !self.inbound_peers.contains_key(&peer) {
                         self.unbind_peer(&peer);
                     }
+                    // The dialer refused or cancelled this attempt. Without a hold the next
+                    // round would send the same dial again.
+                    if let Some(candidate) = candidate {
+                        let now = eff.clock().await;
+                        self.hold_dial_many(peer, std::iter::once(candidate), now, DIAL_HOLDOFF);
+                    }
                 }
                 return;
             }
         };
-        let Some(peer) = self.peer_for_dial(id) else { return };
-        if let Some(conn_id) = established {
+        let Some(peer) = self.peer_for_dial(id) else {
+            self.release_dial(id);
+            return;
+        };
+        self.release_dial(id);
+        if let Some((connected, conn_id)) = established {
+            self.dial_failures.remove(&peer);
             if let Some(OutboundIntent::Dialing { conn, .. }) = self.outbound_peers.get_mut(&peer) {
                 *conn = Some(conn_id);
+            }
+            if connected != peer
+                && let Some(intent) = self.outbound_peers.remove(&peer)
+            {
+                let owned = match &intent {
+                    OutboundIntent::Dialing { candidate, .. } => Some(candidate.clone()),
+                    OutboundIntent::Connected(bearer) => Some(bearer.candidate.clone()),
+                };
+                self.outbound_peers.insert(connected, intent);
+                // Only the name this dial was opened for follows the socket.
+                if let Some(candidate) = owned
+                    && self.bound.get(&candidate).copied() == Some(peer)
+                {
+                    self.bound.insert(candidate, connected);
+                }
+                // The head socket is gone unless an inbound is still there.
+                if !self.inbound_peers.contains_key(&peer) {
+                    self.bound.retain(|_, bound| *bound != peer);
+                }
             }
             return;
         }
@@ -587,9 +748,21 @@ impl PeerSelection {
             }
         };
         let now = eff.clock().await;
+        let static_peer = self.is_static_peer(&peer, eff).await;
         let names = self.related_candidates(peer, eff).await;
         self.unbind_peer(&peer);
-        self.hold_dial_many(peer, names.into_iter().chain(std::iter::once(candidate)), now, DIAL_HOLDOFF);
+        let failures = {
+            let count = self.dial_failures.entry(peer).or_insert(0);
+            *count = count.saturating_add(1);
+            *count
+        };
+        if failures >= DIAL_FORGET_AFTER && !static_peer {
+            self.forgotten.insert(peer);
+            return;
+        }
+        let seed: [u8; 32] = eff.external(GenerateRandomSeed).await;
+        let hold = failed_dial_hold(failures, seed);
+        self.hold_dial_many(peer, names.into_iter().chain(std::iter::once(candidate)), now, hold);
     }
 
     /// Hold `peer` and `also` until `now + hold`. A later call keeps the further deadline.
@@ -969,6 +1142,7 @@ impl PeerSelection {
         excluded.extend(self.failure_deadlines(eff).await.into_keys());
         self.dial_holdoff.retain(|_, until| *until > now);
         excluded.extend(self.dial_holdoff.keys().cloned());
+        excluded.extend(self.forgotten.iter().copied().map(PeerCandidate::from));
         excluded.extend(self.static_candidates.iter().cloned());
         for (candidate, peer) in &self.bound {
             if self.static_candidates.contains(candidate) {
@@ -1008,18 +1182,18 @@ impl PeerSelection {
     }
 
     async fn expire_lost_dials(&mut self, view: Option<&PeerView>, now: Instant, eff: &Effects<PeerSelectionMsg>) {
-        let lost_after = self.dial_lost_after();
-        let peers: Vec<(Peer, Instant, PeerCandidate, Option<ConnectionId>)> = self
+        self.release_deferred_claims(now);
+        let peers: Vec<(Peer, amaru_protocols::dialer::DialId, Instant, PeerCandidate, Option<ConnectionId>)> = self
             .outbound_peers
             .iter()
             .filter_map(|(peer, intent)| match intent {
-                OutboundIntent::Dialing { since, candidate, conn, .. } => {
-                    Some((*peer, *since, candidate.clone(), *conn))
+                OutboundIntent::Dialing { id, since, candidate, conn, .. } => {
+                    Some((*peer, *id, *since, candidate.clone(), *conn))
                 }
                 OutboundIntent::Connected(_) => None,
             })
             .collect();
-        for (peer, since, candidate, conn) in peers {
+        for (peer, id, since, candidate, conn) in peers {
             let established = view.and_then(|view| {
                 view.connections
                     .iter()
@@ -1044,6 +1218,7 @@ impl PeerSelection {
                 // The handshake died before the peers view installed this id, so there is no
                 // close to match. The manager already dropped the socket.
                 if connect_failed_since(view, peer, since) {
+                    self.release_dial(id);
                     self.outbound_peers.remove(&peer);
                     if !self.inbound_peers.contains_key(&peer) {
                         self.unbind_peer(&peer);
@@ -1068,6 +1243,7 @@ impl PeerSelection {
                     } else {
                         self.clear_dial_holdoff(peer, &candidate, eff).await;
                     }
+                    self.release_dial(id);
                     self.outbound_peers.remove(&peer);
                     self.unbind_peer(&peer);
                     // The inbound may still be lowered. The hold is what stops promotion.
@@ -1090,9 +1266,11 @@ impl PeerSelection {
                 }
                 continue;
             }
-            // No socket yet. The dialer may still be in the connect.
-            if now >= since + lost_after {
+            // No socket yet. The dialer may still be walking this dial's addresses.
+            if now >= since + self.dial_lost_after_for(id) {
                 let names = self.related_candidates(peer, eff).await;
+                // The worker may still be connecting. A report releases the claim; this is the backstop.
+                self.defer_claim_release(id, now);
                 self.outbound_peers.remove(&peer);
                 self.unbind_peer(&peer);
                 self.hold_dial_many(peer, names, now, DIAL_HOLDOFF);
@@ -1118,6 +1296,10 @@ impl PeerSelection {
         now: Instant,
         eff: &Effects<PeerSelectionMsg>,
     ) {
+        if let Some(OutboundIntent::Dialing { id, .. }) = self.outbound_peers.get(&peer) {
+            let id = *id;
+            self.release_dial(id);
+        }
         let bearer = DesiredBearer::cooling(conn_id, candidate, now);
         eff.send(&self.manager, ManagerMessage::SetLocalUse { peer, conn_id, local_use: MiniProtocolUse::None }).await;
         self.outbound_peers.insert(peer, OutboundIntent::Connected(bearer));
@@ -1433,6 +1615,10 @@ impl PeerSelection {
             return;
         }
         let peer = viewed_peer(&conn.peer);
+        if let Some(OutboundIntent::Dialing { id, .. }) = self.outbound_peers.get(&peer) {
+            let id = *id;
+            self.release_dial(id);
+        }
         // A retired socket kept dialling until this handshake appeared. Install it cooled,
         // not at Diffusion. This round's time is the send time, so a later round can resend
         // None once the interval has passed.
@@ -1598,9 +1784,8 @@ impl PeerSelection {
     }
 
     fn lost_dial_due(&self, now: Instant) -> bool {
-        let lost_after = self.dial_lost_after();
         self.outbound_peers.values().any(|intent| match intent {
-            OutboundIntent::Dialing { since, conn: None, .. } => now >= *since + lost_after,
+            OutboundIntent::Dialing { id, since, conn: None, .. } => now >= *since + self.dial_lost_after_for(*id),
             OutboundIntent::Dialing { conn: Some(_), .. } | OutboundIntent::Connected(_) => false,
         })
     }
@@ -1648,10 +1833,9 @@ impl PeerSelection {
         if let Some(when) = self.next_evict_at {
             consider(when);
         }
-        let lost_after = self.dial_lost_after();
         for intent in self.outbound_peers.values() {
-            if let OutboundIntent::Dialing { since, conn: None, .. } = intent {
-                consider(*since + lost_after);
+            if let OutboundIntent::Dialing { id, since, conn: None, .. } = intent {
+                consider(*since + self.dial_lost_after_for(*id));
             }
         }
         for attempt in self.disconnect_sent.values() {
@@ -1892,12 +2076,13 @@ pub async fn stage(mut state: PeerSelection, msg: PeerSelectionMsg, eff: Effects
         }
         PeerSelectionMsg::AddPeer(peer) => {
             let was_banned = state.cooldowns.cooldown_until.remove(&peer).is_some();
-            if !state.outbound_peers.contains_key(&peer) {
+            if !state.address_claimed(peer) {
                 let candidate = PeerCandidate::from(peer);
                 info!(protocols::peer_selection::peer::ADDED, peer, candidate = candidate.clone(), was_banned);
                 let now = eff.clock().await;
                 let id = state.mint_dial_id();
-                eff.send(&state.dialer, DialerMsg::Dial { id, peer }).await;
+                eff.send(&state.dialer, DialerMsg::Dial { id, peer, alternatives: Vec::new() }).await;
+                state.claim_dial(id, peer, &[]);
                 state.outbound_peers.insert(peer, OutboundIntent::Dialing { id, since: now, candidate, conn: None });
             } else {
                 info!(protocols::peer_selection::peer::ADD_SKIPPED, peer, reason = "already_added");
@@ -1980,6 +2165,8 @@ pub async fn stage(mut state: PeerSelection, msg: PeerSelectionMsg, eff: Effects
                 }
             } else if let Some(until) = state.suppress_until(peer, now) {
                 state.push_dial_holdoff(candidate, until);
+            } else if state.listed_cover(&candidate, &eff).await.is_some() {
+                // A later address of this answer already carries the name.
             } else {
                 state.start_dial(candidate, origin, peer, now, &eff, &mut budget).await;
             }

@@ -149,11 +149,39 @@ impl PeerSelection {
             return None;
         }
         let previous = self.bound.get(candidate).copied().filter(|bound| *bound != peer)?;
+        // `peer` is only the first address. A later address that this answer still
+        // lists is the connection we already have, so the name stays there.
+        if self.alternatives(candidate, eff).await.iter().any(|(_, addr)| *addr == previous) {
+            return None;
+        }
         self.bound.remove(candidate);
         if self.is_static_peer(&previous, eff).await {
             return None;
         }
         Some(previous)
+    }
+
+    /// Whether `peer` is already the connection opened for `candidate`.
+    fn address_covers(&self, candidate: &PeerCandidate, peer: Peer) -> bool {
+        let named = self.bound.get(candidate).copied() == Some(peer);
+        match self.outbound_peers.get(&peer) {
+            Some(OutboundIntent::Dialing { candidate: dialled, .. }) if dialled == candidate => true,
+            Some(OutboundIntent::Connected(bearer)) if &bearer.candidate == candidate => true,
+            Some(OutboundIntent::Dialing { .. } | OutboundIntent::Connected(_)) | None => named,
+        }
+    }
+
+    /// An address of this answer that already carries the name.
+    pub(super) async fn listed_cover(
+        &self,
+        candidate: &PeerCandidate,
+        eff: &Effects<PeerSelectionMsg>,
+    ) -> Option<Peer> {
+        self.alternatives(candidate, eff)
+            .await
+            .into_iter()
+            .map(|(_, peer)| peer)
+            .find(|peer| self.address_covers(candidate, *peer))
     }
 
     /// A configured hostname no longer resolves to this socket.
@@ -179,7 +207,9 @@ impl PeerSelection {
             self.inbound_peers.insert(peer, bearer);
         }
         match outbound {
-            Some(OutboundIntent::Dialing { conn: None, .. }) => {
+            Some(OutboundIntent::Dialing { id, conn: None, .. }) => {
+                // The connect can still be in flight. Cancel does not free that address yet.
+                self.defer_claim_release(id, now);
                 eff.send(&self.dialer, amaru_protocols::dialer::DialerMsg::Cancel(peer)).await;
             }
             Some(OutboundIntent::Dialing { id, since, candidate, conn: Some(conn_id) }) => {
@@ -234,7 +264,12 @@ impl PeerSelection {
         let mut dials = Vec::new();
         for candidate in candidates {
             let alternatives = self.alternatives(&candidate, eff).await;
-            let peer = alternatives.first().map(|(_, peer)| *peer).or_else(|| self.bound.get(&candidate).copied());
+            // A later address covers this name when the name is bound to it, or that dial
+            // was opened for the name. Another peer's dial of the same socket does not.
+            let named = self.bound.get(&candidate).copied();
+            let covered =
+                alternatives.iter().map(|(_, peer)| *peer).find(|peer| self.address_covers(&candidate, *peer));
+            let peer = covered.or_else(|| alternatives.first().map(|(_, peer)| *peer)).or(named);
             let outbound = peer.and_then(|peer| self.outbound_peers.get(&peer));
             let (outbound_dialing, outbound_connected) = match outbound {
                 Some(OutboundIntent::Dialing { .. }) => (true, None),

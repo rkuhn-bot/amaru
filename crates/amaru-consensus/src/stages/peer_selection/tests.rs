@@ -96,7 +96,7 @@ fn adopt(conn: &ViewConnection, wanted: MiniProtocolUse) -> DesiredBearer {
 }
 
 fn socket_dial(peer: Peer) -> DialerMsg {
-    DialerMsg::Dial { id: amaru_protocols::dialer::DialId::new(1), peer }
+    DialerMsg::Dial { id: amaru_protocols::dialer::DialId::new(1), peer, alternatives: Vec::new() }
 }
 
 fn connected(peer: Peer, conn_id: ConnectionId, wanted: MiniProtocolUse, applied: MiniProtocolUse) -> OutboundIntent {
@@ -1189,6 +1189,450 @@ fn a_failed_dial_is_matched_by_its_id() {
 }
 
 #[test]
+fn a_connected_later_address_covers_the_static_name() {
+    let head = TestPrep::peer("9.9.9.9:9");
+    let other = TestPrep::peer("8.8.8.8:8");
+    let name = relay();
+    let mut prep = test_prep(&[]);
+    prep.extra_static.insert(name.clone());
+    prep.state.target_upstream_peers = 1;
+    far_deadlines(&mut prep.state);
+    prep.resolutions.insert(name.clone(), vec![(NON_SRV_PRIORITY, head), (NON_SRV_PRIORITY, other)]);
+    prep.state.bound.insert(name.clone(), other);
+    prep.state.outbound_peers.insert(
+        other,
+        connected(other, ConnectionId::initial(), MiniProtocolUse::Diffusion, MiniProtocolUse::Diffusion),
+    );
+    let (running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Initialize);
+    assert!(dialer_sends(&running).is_empty(), "the live address already covers the name");
+    assert!(ps_state(&running).outbound_peers.contains_key(&other));
+    assert!(!ps_state(&running).outbound_peers.contains_key(&head));
+}
+
+#[test]
+fn a_reresolve_keeps_a_later_address_that_is_still_listed() {
+    let head = TestPrep::peer("9.9.9.9:9");
+    let other = TestPrep::peer("8.8.8.8:8");
+    let name = relay();
+    let mut prep = test_prep(&[]);
+    prep.extra_static.insert(name.clone());
+    prep.state.target_upstream_peers = 1;
+    far_deadlines(&mut prep.state);
+    prep.resolutions.insert(name.clone(), vec![(NON_SRV_PRIORITY, head), (NON_SRV_PRIORITY, other)]);
+    prep.state.bound.insert(name.clone(), other);
+    prep.state.outbound_peers.insert(
+        other,
+        connected(other, ConnectionId::initial(), MiniProtocolUse::Diffusion, MiniProtocolUse::Diffusion),
+    );
+
+    let (running, _guards, _logs) = setup(
+        &prep,
+        PeerSelectionMsg::Resolved(ResolvePeerCandidateResult {
+            candidate: name.clone(),
+            origin: crate::performance::PeerSource::Static,
+            peer: Some(head),
+            failure: None,
+            recheck_after: None,
+        }),
+    );
+    assert!(dialer_sends(&running).is_empty(), "the head is not dialled over the live address");
+    assert!(!manager_sends(&running).iter().any(|msg| matches!(
+        msg,
+        ManagerMessage::SetLocalUse { peer, local_use, .. }
+            if *peer == other && *local_use == MiniProtocolUse::None
+    )));
+    let state = ps_state(&running);
+    assert_eq!(state.bound.get(&name).copied(), Some(other));
+    assert_eq!(wanted(&state, other), MiniProtocolUse::Diffusion);
+    assert!(!state.outbound_peers.contains_key(&head));
+}
+
+#[test]
+fn a_forgotten_head_dials_the_next_address() {
+    let head = TestPrep::peer("9.9.9.9:9");
+    let other = TestPrep::peer("8.8.8.8:8");
+    let name = relay();
+    let mut prep = test_prep(&[]);
+    prep.state.target_upstream_peers = 0;
+    far_deadlines(&mut prep.state);
+    prep.state.forgotten.insert(head);
+    prep.resolutions.insert(name.clone(), vec![(NON_SRV_PRIORITY, head), (NON_SRV_PRIORITY, other)]);
+
+    let (running, _guards, _logs) = setup(&prep, resolved(name, head));
+    assert_eq!(
+        dialer_sends(&running),
+        vec![DialerMsg::Dial { id: amaru_protocols::dialer::DialId::new(1), peer: other, alternatives: Vec::new() }]
+    );
+}
+
+#[test]
+fn a_forgotten_head_does_not_take_an_address_another_dial_owns() {
+    let head = TestPrep::peer("9.9.9.9:9");
+    let other = TestPrep::peer("8.8.8.8:8");
+    let name = relay();
+    let mut prep = test_prep(&[]);
+    prep.state.target_upstream_peers = 0;
+    far_deadlines(&mut prep.state);
+    prep.state.forgotten.insert(head);
+    prep.resolutions.insert(name.clone(), vec![(NON_SRV_PRIORITY, head), (NON_SRV_PRIORITY, other)]);
+    prep.state.outbound_peers.insert(
+        other,
+        OutboundIntent::Dialing {
+            id: amaru_protocols::dialer::DialId::new(7),
+            since: sim_t0(),
+            candidate: PeerCandidate::from(other),
+            conn: None,
+        },
+    );
+
+    let (running, _guards, _logs) = setup(&prep, resolved(name.clone(), head));
+
+    assert!(dialer_sends(&running).is_empty());
+    match ps_state(&running).outbound_peers.get(&other) {
+        Some(OutboundIntent::Dialing { id, .. }) => {
+            assert_eq!(*id, amaru_protocols::dialer::DialId::new(7));
+        }
+        other_intent => panic!("the other dial stays, got {other_intent:?}"),
+    }
+    assert!(ps_state(&running).dial_holdoff.contains_key(&name));
+}
+
+#[test]
+fn a_failover_rebinds_only_the_name_it_dialled() {
+    let head = TestPrep::peer("9.9.9.9:9");
+    let other = TestPrep::peer("8.8.8.8:8");
+    let dialled = relay();
+    let shared = PeerCandidate::host("other.example".parse().unwrap(), 3001);
+    let mut prep = test_prep(&[]);
+    prep.state.target_upstream_peers = 0;
+    far_deadlines(&mut prep.state);
+    prep.state.bound.insert(dialled.clone(), head);
+    prep.state.bound.insert(shared.clone(), head);
+    prep.state.outbound_peers.insert(
+        head,
+        OutboundIntent::Dialing {
+            id: amaru_protocols::dialer::DialId::new(4),
+            since: sim_t0(),
+            candidate: dialled.clone(),
+            conn: None,
+        },
+    );
+
+    let (running, _guards, _logs) = setup(
+        &prep,
+        PeerSelectionMsg::DialReported(amaru_protocols::dialer::DialReport::Established {
+            id: amaru_protocols::dialer::DialId::new(4),
+            peer: other,
+            conn_id: ConnectionId::initial(),
+        }),
+    );
+
+    let state = ps_state(&running);
+    assert_eq!(state.bound.get(&dialled).copied(), Some(other));
+    assert!(!state.bound.contains_key(&shared), "a name that only shared the head is free");
+    assert!(state.outbound_peers.contains_key(&other));
+    assert!(!state.outbound_peers.contains_key(&head));
+}
+
+#[test]
+fn a_failover_keeps_a_name_bound_to_a_live_inbound() {
+    let head = TestPrep::peer("9.9.9.9:9");
+    let other = TestPrep::peer("8.8.8.8:8");
+    let dialled = relay();
+    let shared = PeerCandidate::host("other.example".parse().unwrap(), 3001);
+    let mut ids = ConnectionId::initial();
+    let inbound_id = ids.get_and_increment();
+    let outbound_id = ids.get_and_increment();
+    let mut prep = test_prep(&[]);
+    prep.state.target_upstream_peers = 0;
+    far_deadlines(&mut prep.state);
+    prep.state.bound.insert(dialled.clone(), head);
+    prep.state.bound.insert(shared.clone(), head);
+    let mut inbound =
+        adopt(&view_conn(head, inbound_id, ConnectionDirection::Inbound, MiniProtocolUse::None), MiniProtocolUse::None);
+    inbound.local_use_sent_at = Some(sim_t0());
+    prep.state.inbound_peers.insert(head, inbound);
+    prep.state.outbound_peers.insert(
+        head,
+        OutboundIntent::Dialing {
+            id: amaru_protocols::dialer::DialId::new(4),
+            since: sim_t0(),
+            candidate: dialled.clone(),
+            conn: None,
+        },
+    );
+
+    let (running, _guards, _logs) = setup(
+        &prep,
+        PeerSelectionMsg::DialReported(amaru_protocols::dialer::DialReport::Established {
+            id: amaru_protocols::dialer::DialId::new(4),
+            peer: other,
+            conn_id: outbound_id,
+        }),
+    );
+
+    let state = ps_state(&running);
+    assert_eq!(state.bound.get(&dialled).copied(), Some(other));
+    assert_eq!(state.bound.get(&shared).copied(), Some(head));
+}
+
+#[test]
+fn a_forgotten_head_skips_an_address_another_dial_has_queued() {
+    let head = TestPrep::peer("9.9.9.9:9");
+    let busy = TestPrep::peer("8.8.8.8:8");
+    let free = TestPrep::peer("7.7.7.7:7");
+    let owner = TestPrep::peer("6.6.6.6:6");
+    let name = relay();
+    let mut prep = test_prep(&[]);
+    prep.state.target_upstream_peers = 0;
+    far_deadlines(&mut prep.state);
+    prep.state.forgotten.insert(head);
+    prep.resolutions
+        .insert(name.clone(), vec![(NON_SRV_PRIORITY, head), (NON_SRV_PRIORITY, busy), (NON_SRV_PRIORITY, free)]);
+    prep.state.outbound_peers.insert(
+        owner,
+        OutboundIntent::Dialing {
+            id: amaru_protocols::dialer::DialId::new(3),
+            since: sim_t0(),
+            candidate: PeerCandidate::from(owner),
+            conn: None,
+        },
+    );
+    prep.state.dial_addresses.insert(amaru_protocols::dialer::DialId::new(3), BTreeSet::from([owner, busy]));
+
+    let (running, _guards, _logs) = setup(&prep, resolved(name, head));
+
+    assert_eq!(
+        dialer_sends(&running),
+        vec![DialerMsg::Dial { id: amaru_protocols::dialer::DialId::new(1), peer: free, alternatives: Vec::new() }]
+    );
+    assert!(ps_state(&running).outbound_peers.contains_key(&owner));
+}
+
+#[test]
+fn a_claimed_head_dials_the_next_free_address() {
+    let head = TestPrep::peer("9.9.9.9:9");
+    let free = TestPrep::peer("7.7.7.7:7");
+    let owner = TestPrep::peer("6.6.6.6:6");
+    let name = relay();
+    let mut prep = test_prep(&[]);
+    prep.state.target_upstream_peers = 0;
+    far_deadlines(&mut prep.state);
+    prep.resolutions.insert(name.clone(), vec![(NON_SRV_PRIORITY, head), (NON_SRV_PRIORITY, free)]);
+    prep.state.outbound_peers.insert(
+        owner,
+        OutboundIntent::Dialing {
+            id: amaru_protocols::dialer::DialId::new(3),
+            since: sim_t0(),
+            candidate: PeerCandidate::from(owner),
+            conn: None,
+        },
+    );
+    prep.state.dial_addresses.insert(amaru_protocols::dialer::DialId::new(3), BTreeSet::from([owner, head]));
+
+    let (running, _guards, _logs) = setup(&prep, resolved(name, head));
+
+    assert_eq!(
+        dialer_sends(&running),
+        vec![DialerMsg::Dial { id: amaru_protocols::dialer::DialId::new(1), peer: free, alternatives: Vec::new() }]
+    );
+}
+
+#[test]
+fn an_added_peer_does_not_take_an_address_another_dial_has_queued() {
+    let busy = TestPrep::peer("8.8.8.8:8");
+    let owner = TestPrep::peer("6.6.6.6:6");
+    let mut prep = test_prep(&[]);
+    prep.state.target_upstream_peers = 0;
+    far_deadlines(&mut prep.state);
+    prep.state.outbound_peers.insert(
+        owner,
+        OutboundIntent::Dialing {
+            id: amaru_protocols::dialer::DialId::new(3),
+            since: sim_t0(),
+            candidate: PeerCandidate::from(owner),
+            conn: None,
+        },
+    );
+    prep.state.dial_addresses.insert(amaru_protocols::dialer::DialId::new(3), BTreeSet::from([owner, busy]));
+
+    let (running, _guards, _logs) = setup(&prep, PeerSelectionMsg::AddPeer(busy));
+
+    assert!(dialer_sends(&running).is_empty());
+    assert!(ps_state(&running).outbound_peers.contains_key(&owner));
+    assert!(!ps_state(&running).outbound_peers.contains_key(&busy));
+}
+
+#[test]
+fn a_forgotten_static_peer_does_not_block_the_next() {
+    let forgotten = TestPrep::peer("1.1.1.1:1");
+    let later = TestPrep::peer("9.9.9.9:9");
+    let mut prep = test_prep(&["1.1.1.1:1", "9.9.9.9:9"]);
+    prep.state.target_upstream_peers = 0;
+    far_deadlines(&mut prep.state);
+    prep.state.forgotten.insert(forgotten);
+
+    let (running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Initialize);
+
+    assert_eq!(dialer_sends(&running), vec![socket_dial(later)]);
+    assert!(ps_state(&running).dial_holdoff.contains_key(&PeerCandidate::from(forgotten)));
+}
+
+#[test]
+fn a_lost_dial_keeps_a_queued_address_until_the_dialer_answers() {
+    let head = TestPrep::peer("4.4.4.4:4");
+    let busy = TestPrep::peer("8.8.8.8:8");
+    let later = TestPrep::peer("9.9.9.9:9");
+    let mut prep = test_prep(&["8.8.8.8:8", "9.9.9.9:9"]);
+    prep.state.target_upstream_peers = 0;
+    prep.state.connection_timeout = Duration::ZERO;
+    far_deadlines(&mut prep.state);
+    let since = amaru_pure_stage::Instant::at_offset(Duration::from_secs(2), start_in_era().relative_time);
+    let id = amaru_protocols::dialer::DialId::new(3);
+    prep.state
+        .outbound_peers
+        .insert(head, OutboundIntent::Dialing { id, conn: None, since, candidate: PeerCandidate::from(head) });
+    prep.state.dial_addresses.insert(id, BTreeSet::from([head, busy]));
+
+    let (running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Tick);
+
+    assert!(dialer_sends(&running).iter().any(|msg| matches!(msg, DialerMsg::Cancel(peer) if *peer == head)));
+    assert_eq!(
+        dialer_sends(&running).into_iter().filter(|msg| matches!(msg, DialerMsg::Dial { .. })).collect::<Vec<_>>(),
+        vec![socket_dial(later)]
+    );
+    assert!(ps_state(&running).dial_addresses.get(&id).is_some_and(|addrs| addrs.contains(&busy)));
+    assert!(!ps_state(&running).outbound_peers.contains_key(&busy));
+}
+
+#[test]
+fn a_lost_dial_keeps_its_address_through_the_holdoff_wake() {
+    let head = TestPrep::peer("4.4.4.4:4");
+    let busy = TestPrep::peer("8.8.8.8:8");
+    let later = TestPrep::peer("9.9.9.9:9");
+    let mut prep = test_prep(&["8.8.8.8:8", "9.9.9.9:9"]);
+    prep.state.target_upstream_peers = 0;
+    far_deadlines(&mut prep.state);
+    let since = amaru_pure_stage::Instant::at_offset(Duration::ZERO, start_in_era().relative_time);
+    let id = amaru_protocols::dialer::DialId::new(3);
+    prep.state
+        .outbound_peers
+        .insert(head, OutboundIntent::Dialing { id, conn: None, since, candidate: PeerCandidate::from(head) });
+    prep.state.dial_addresses.insert(id, BTreeSet::from([head, busy]));
+
+    let (mut running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Tick);
+    drive_until(&mut running, sim_t0() + DIAL_HOLDOFF);
+
+    let dials: Vec<_> =
+        dialer_sends(&running).into_iter().filter(|msg| matches!(msg, DialerMsg::Dial { .. })).collect();
+    assert_eq!(dials, vec![socket_dial(later)]);
+    assert!(ps_state(&running).dial_addresses.get(&id).is_some_and(|addrs| addrs.contains(&busy)));
+    assert!(!ps_state(&running).outbound_peers.contains_key(&busy));
+}
+
+#[test]
+fn a_dial_with_several_addresses_is_not_cancelled_at_the_first_timeout() {
+    let peer = TestPrep::peer("9.9.9.9:9");
+    let mut prep = test_prep(&[]);
+    prep.state.target_upstream_peers = 0;
+    prep.state.target_downstream_peers = 0;
+    prep.state.connection_timeout = Duration::from_secs(2);
+    far_deadlines(&mut prep.state);
+    let id = amaru_protocols::dialer::DialId::new(4);
+    prep.state.dial_widths.insert(id, 4);
+    prep.state
+        .outbound_peers
+        .insert(peer, OutboundIntent::Dialing { id, conn: None, since: sim_t0(), candidate: relay() });
+    prep.scripted_view = Some(peer_view(1, Vec::new(), BTreeMap::new()));
+
+    let (mut running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Tick);
+    let one = prep.state.connection_timeout + super::DIAL_LOST_GRACE + Duration::from_secs(1);
+    drive_until(&mut running, sim_t0() + one);
+    assert!(matches!(ps_state(&running).outbound_peers.get(&peer), Some(OutboundIntent::Dialing { conn: None, .. })));
+    assert!(!dialer_sends(&running).iter().any(|msg| matches!(msg, DialerMsg::Cancel(_))));
+
+    let all = prep.state.connection_timeout.saturating_mul(4) + super::DIAL_LOST_GRACE;
+    drive_until(&mut running, sim_t0() + all);
+    assert!(!ps_state(&running).outbound_peers.contains_key(&peer));
+    assert!(dialer_sends(&running).iter().any(|msg| matches!(msg, DialerMsg::Cancel(cancelled) if *cancelled == peer)));
+}
+
+#[test]
+fn a_resolved_name_dials_every_address_in_order() {
+    let head = TestPrep::peer("9.9.9.9:9");
+    let other = TestPrep::peer("8.8.8.8:8");
+    let name = relay();
+    let mut prep = test_prep(&[]);
+    prep.state.target_upstream_peers = 1;
+    far_deadlines(&mut prep.state);
+    prep.resolutions.insert(name.clone(), vec![(NON_SRV_PRIORITY, head), (NON_SRV_PRIORITY, other)]);
+
+    let (running, _guards, _logs) = setup(&prep, resolved(name, head));
+    assert_eq!(
+        dialer_sends(&running),
+        vec![DialerMsg::Dial { id: amaru_protocols::dialer::DialId::new(1), peer: head, alternatives: vec![other] }]
+    );
+}
+
+#[test]
+fn a_peer_is_forgotten_after_five_failed_dials() {
+    let peer = TestPrep::peer("10.0.0.1:1");
+    let mut prep = test_prep(&[]);
+    prep.state.target_upstream_peers = 0;
+    far_deadlines(&mut prep.state);
+    prep.state.dial_failures.insert(peer, 4);
+    prep.state.outbound_peers.insert(
+        peer,
+        OutboundIntent::Dialing {
+            id: amaru_protocols::dialer::DialId::new(3),
+            conn: None,
+            since: sim_t0(),
+            candidate: PeerCandidate::from(peer),
+        },
+    );
+
+    let (running, _guards, _logs) = crate::stages::peer_selection::test_setup::setup_preload(
+        &prep,
+        [PeerSelectionMsg::DialReported(amaru_protocols::dialer::DialReport::Failed {
+            id: amaru_protocols::dialer::DialId::new(3),
+        })],
+    );
+    let state = ps_state(&running);
+    assert!(state.forgotten.contains(&peer));
+    assert!(!state.outbound_peers.contains_key(&peer));
+    assert!(!state.dial_holdoff.contains_key(&PeerCandidate::from(peer)));
+}
+
+#[test]
+fn a_configured_peer_is_not_forgotten_after_five_failed_dials() {
+    let peer = TestPrep::peer("10.0.0.1:1");
+    let mut prep = test_prep(&["10.0.0.1:1"]);
+    prep.state.target_upstream_peers = 0;
+    far_deadlines(&mut prep.state);
+    prep.state.dial_failures.insert(peer, 4);
+    prep.state.outbound_peers.insert(
+        peer,
+        OutboundIntent::Dialing {
+            id: amaru_protocols::dialer::DialId::new(3),
+            conn: None,
+            since: sim_t0(),
+            candidate: PeerCandidate::from(peer),
+        },
+    );
+
+    let (running, _guards, _logs) = crate::stages::peer_selection::test_setup::setup_preload(
+        &prep,
+        [PeerSelectionMsg::DialReported(amaru_protocols::dialer::DialReport::Failed {
+            id: amaru_protocols::dialer::DialId::new(3),
+        })],
+    );
+    let state = ps_state(&running);
+    let hold = failed_dial_hold(5, [0x42; 32]);
+    assert!(!state.forgotten.contains(&peer));
+    assert_eq!(state.dial_holdoff.get(&PeerCandidate::from(peer)).copied(), Some(sim_t0() + hold));
+}
+
+#[test]
 fn a_banned_static_peer_is_not_dialed() {
     let peer = TestPrep::peer("10.0.0.1:1");
     let mut prep = test_prep(&["10.0.0.1:1"]);
@@ -1861,7 +2305,10 @@ fn a_resolved_name_dials_when_the_peer_is_free() {
 
     let (running, _guards, mut logs) = setup(&prep, resolved(name.clone(), peer));
     let state = ps_state(&running);
-    assert_eq!(dialer_sends(&running), vec![DialerMsg::Dial { id: amaru_protocols::dialer::DialId::new(1), peer }]);
+    assert_eq!(
+        dialer_sends(&running),
+        vec![DialerMsg::Dial { id: amaru_protocols::dialer::DialId::new(1), peer, alternatives: Vec::new() }]
+    );
     assert!(matches!(
         state.outbound_peers.get(&peer),
         Some(OutboundIntent::Dialing { candidate, .. }) if candidate == &name
@@ -2024,7 +2471,7 @@ fn a_dropped_dial_releases_its_name() {
     let state = ps_state(&running);
     assert!(state.outbound_peers.is_empty());
     assert!(!state.bound.contains_key(&name));
-    assert!(state.dial_holdoff.is_empty());
+    assert!(state.dial_holdoff.contains_key(&name));
 }
 
 #[test]
@@ -2197,10 +2644,11 @@ fn a_failed_dial_holds_off_and_the_refill_survives_a_stale_close() {
         })],
     );
     let state = ps_state(&running);
+    let hold = failed_dial_hold(1, [0x42; 32]);
     assert!(state.outbound_peers.is_empty(), "the failure holds the refill: {:?}", state.outbound_peers);
-    assert_eq!(state.dial_holdoff.get(&PeerCandidate::from(peer)).copied(), Some(sim_t0() + DIAL_HOLDOFF));
+    assert_eq!(state.dial_holdoff.get(&PeerCandidate::from(peer)).copied(), Some(sim_t0() + hold));
 
-    drive_until(&mut running, sim_t0() + DIAL_HOLDOFF + Duration::from_millis(1));
+    drive_until(&mut running, sim_t0() + hold + Duration::from_millis(1));
     let state = ps_state(&running);
     assert!(
         matches!(state.outbound_peers.get(&peer), Some(OutboundIntent::Dialing { .. })),
