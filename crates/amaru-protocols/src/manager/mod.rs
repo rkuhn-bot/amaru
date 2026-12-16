@@ -47,9 +47,9 @@ mod tests;
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ManagerMessage {
-    /// Remove a peer and terminate all of its connections.
-    RemovePeer(Peer),
     /// Terminate the given connection only.
+    ///
+    /// The id may still be handshaking. The stage is asked to stop, and the socket is closed.
     Disconnect(Peer, ConnectionId),
     /// Start listening for incoming connections on the given socket address.
     Listen(SocketAddr),
@@ -62,8 +62,7 @@ pub enum ManagerMessage {
     NewTip(Point, TraceContext<CarriedHeader>),
     /// INTERNAL message sent from the connection stage only!
     ///
-    /// Must contain the connection ID so that we can then close the actual socket;
-    /// the `peers` entry could already have been removed by RemovePeer.
+    /// Must contain the connection ID so that we can then close the actual socket.
     // TODO move to separate message type
     ConnectionDied(Peer, ConnectionId, Role),
     /// INTERNAL message sent by the accept stage after accepting a new connection.
@@ -99,7 +98,6 @@ pub enum ManagerMessage {
 impl ManagerMessage {
     fn message_type(&self) -> &'static str {
         match self {
-            ManagerMessage::RemovePeer(_) => "RemovePeer",
             ManagerMessage::Disconnect(..) => "Disconnect",
             ManagerMessage::Listen(_) => "Listen",
             ManagerMessage::FetchBlocks { .. } => "FetchBlocks",
@@ -701,47 +699,6 @@ where
         }
     }
 
-    async fn remove_peer(&mut self, peer: Peer, eff: &Effects<ManagerMessage>) {
-        let entry = self.peers.remove(&peer);
-        let pending_ids: Vec<ConnectionId> =
-            self.pending.iter().filter(|(_, pending)| pending.peer == peer).map(|(id, _)| *id).collect();
-        if entry.is_none() && pending_ids.is_empty() {
-            info!(protocols::manager::peer::DISCONNECT_IGNORED, peer, reason = "not_connected");
-            return;
-        }
-        for conn_id in pending_ids {
-            let Some(pending) = self.pending.remove(&conn_id) else { continue };
-            let direction = match pending.direction {
-                ConnectionDirection::Inbound => "inbound",
-                ConnectionDirection::Outbound => "outbound",
-            };
-            info!(protocols::manager::peer::DISCONNECTING, peer, conn_id = conn_id.as_u64(), direction);
-            close_connection(eff, &peer, conn_id).await;
-            eff.send(&pending.stage, ConnectionMessage::Disconnect).await;
-        }
-        let Some(entry) = entry else { return };
-        let inbound = entry.inbound.map(|conn_id| (conn_id, "inbound"));
-        let outbound = match entry.outbound {
-            OutboundState::Connected { conn_id } => Some((conn_id, "outbound")),
-            OutboundState::None | OutboundState::Handshaking { .. } => None,
-        };
-        // Both bearers of the peer leave `connections` before the counts are reported once.
-        let live: Vec<_> = inbound
-            .into_iter()
-            .chain(outbound)
-            .filter_map(|(conn_id, direction)| {
-                self.connections.remove(&conn_id).map(|connection| (conn_id, direction, connection))
-            })
-            .collect();
-        if live.is_empty() {
-            return;
-        }
-        self.record_connection_counts(eff).await;
-        for (conn_id, direction, connection) in live {
-            disconnect_live(eff, peer, conn_id, connection, direction).await;
-        }
-    }
-
     async fn connection_died(&mut self, peer: Peer, conn_id: ConnectionId, role: Role, eff: &Effects<ManagerMessage>) {
         // The stage has ended. The socket may already have been closed before it was asked to stop.
         close_terminated_connection(eff, &peer, conn_id).await;
@@ -907,8 +864,7 @@ where
 ///
 /// The semantics of the operations are as follows:
 /// - Dialed: take an already connected outbound socket unless that slot or id is taken
-/// - RemovePeer: remove a peer from the manager, which terminates a live bearer or an in-flight
-///   stage whose connection id is already known
+/// - Disconnect: stop the stage for that connection id, including one that is still handshaking
 pub async fn stage<MempoolState>(
     mut manager: Manager<MempoolState>,
     msg: ManagerMessage,
@@ -928,10 +884,6 @@ where
             }
             ManagerMessage::Dialed(peer, conn_id) => {
                 manager.dialed(peer, conn_id, &eff).await;
-            }
-            ManagerMessage::RemovePeer(peer) => {
-                let span = debug_span!(protocols::manager::peer::REMOVE, peer);
-                manager.remove_peer(peer, &eff).instrument(span.into()).await;
             }
             ManagerMessage::Disconnect(peer, conn_id) => {
                 debug!(

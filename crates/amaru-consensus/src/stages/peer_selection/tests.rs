@@ -453,7 +453,7 @@ fn a_static_hostname_drops_the_previous_socket_when_dns_changes() {
     assert!(matches!(state.outbound_peers.get(&second), Some(OutboundIntent::Dialing { .. })));
     let sends = manager_sends(&running);
     assert!(sends.iter().any(|msg| matches!(msg, ManagerMessage::ForgetStatic(peer) if *peer == first)));
-    assert!(sends.iter().any(|msg| matches!(msg, ManagerMessage::RemovePeer(peer) if *peer == first)));
+    assert!(!sends.iter().any(|msg| matches!(msg, ManagerMessage::Disconnect(peer, _) if *peer == first)));
     assert!(sends.iter().any(|msg| matches!(msg, ManagerMessage::RememberStatic(peer) if *peer == second)));
     let dials = dialer_sends(&running);
     assert!(dials.iter().any(|msg| matches!(msg, DialerMsg::Cancel(peer) if *peer == first)));
@@ -492,7 +492,8 @@ fn a_configured_socket_stays_when_a_hostname_moves_off_it() {
     assert!(matches!(state.outbound_peers.get(&moved), Some(OutboundIntent::Dialing { .. })));
     let sends = manager_sends(&running);
     assert!(!sends.iter().any(|msg| matches!(msg, ManagerMessage::ForgetStatic(peer) if *peer == listed)));
-    assert!(!sends.iter().any(|msg| matches!(msg, ManagerMessage::RemovePeer(peer) if *peer == listed)));
+    assert!(!sends.iter().any(|msg| matches!(msg, ManagerMessage::Disconnect(peer, _) if *peer == listed)));
+    assert!(!dialer_sends(&running).iter().any(|msg| matches!(msg, DialerMsg::Cancel(peer) if *peer == listed)));
 }
 
 #[test]
@@ -699,12 +700,58 @@ fn a_dial_handed_over_after_cancel_is_disconnected_by_id() {
         [PeerSelectionMsg::adversarial(peer), PeerSelectionMsg::Tick],
     );
     assert!(dialer_sends(&running).iter().any(|msg| matches!(msg, DialerMsg::Cancel(p) if *p == peer)));
-    assert!(manager_sends(&running).iter().any(|msg| matches!(msg, ManagerMessage::RemovePeer(p) if *p == peer)));
     assert!(
         manager_sends(&running)
             .iter()
             .any(|msg| matches!(msg, ManagerMessage::Disconnect(p, id) if *p == peer && *id == conn_id))
     );
+}
+
+#[test]
+fn banning_a_live_connection_disconnects_it_by_id_on_the_next_round() {
+    let peer = TestPrep::peer("5.5.5.7:7");
+    let conn_id = ConnectionId::initial();
+    let mut prep = test_prep(&[]);
+    prep.state.target_upstream_peers = 0;
+    prep.state
+        .outbound_peers
+        .insert(peer, connected(peer, conn_id, MiniProtocolUse::Diffusion, MiniProtocolUse::Diffusion));
+    far_deadlines(&mut prep.state);
+    prep.scripted_view = Some(peer_view(
+        1,
+        vec![view_conn(peer, conn_id, ConnectionDirection::Outbound, MiniProtocolUse::Diffusion)],
+        BTreeMap::new(),
+    ));
+
+    let (banned, _guards, _logs) = setup(&prep, PeerSelectionMsg::adversarial(peer));
+    assert!(manager_sends(&banned).is_empty(), "the ban waits for the next round");
+    assert!(matches!(ps_state(&banned).outbound_peers.get(&peer), Some(OutboundIntent::Connected(_))));
+
+    let (running, _guards, _logs) = crate::stages::peer_selection::test_setup::setup_preload(
+        &prep,
+        [PeerSelectionMsg::adversarial(peer), PeerSelectionMsg::Tick],
+    );
+    assert_eq!(manager_sends(&running), vec![ManagerMessage::Disconnect(peer, conn_id)]);
+    assert!(!ps_state(&running).outbound_peers.contains_key(&peer));
+}
+
+#[test]
+fn a_banned_connection_is_disconnected_when_the_view_is_unchanged() {
+    let peer = TestPrep::peer("5.5.5.8:8");
+    let conn_id = ConnectionId::initial();
+    let mut prep = test_prep(&[]);
+    prep.state.target_upstream_peers = 0;
+    prep.state
+        .outbound_peers
+        .insert(peer, connected(peer, conn_id, MiniProtocolUse::Diffusion, MiniProtocolUse::Diffusion));
+    far_deadlines(&mut prep.state);
+
+    let (running, _guards, _logs) = crate::stages::peer_selection::test_setup::setup_preload(
+        &prep,
+        [PeerSelectionMsg::adversarial(peer), PeerSelectionMsg::Tick],
+    );
+    assert_eq!(manager_sends(&running), vec![ManagerMessage::Disconnect(peer, conn_id)]);
+    assert!(!ps_state(&running).outbound_peers.contains_key(&peer));
 }
 
 #[test]
@@ -726,18 +773,14 @@ fn banned_inbound_reconnect_is_disconnected() {
 }
 
 #[test]
-fn adversarial_reports_during_a_ban_remove_the_peer_once() {
+fn repeated_adversarial_reports_record_one_ban() {
     let peer = TestPrep::peer("6.6.6.6:6");
     let prep = test_prep(&[]);
     let (running, _guards, mut logs) = crate::stages::peer_selection::test_setup::setup_preload(
         &prep,
         [PeerSelectionMsg::adversarial(peer), PeerSelectionMsg::adversarial(peer), PeerSelectionMsg::adversarial(peer)],
     );
-    let removes = manager_sends(&running)
-        .into_iter()
-        .filter(|msg| matches!(msg, ManagerMessage::RemovePeer(p) if *p == peer))
-        .count();
-    assert_eq!(removes, 1);
+    assert!(manager_sends(&running).is_empty());
     assert_eq!(counted_external::<crate::performance::PeerAdversarialEffect>(&running), 1);
     assert_eq!(
         ps_state(&running).cooldowns.cooldown_until.get(&peer).copied(),

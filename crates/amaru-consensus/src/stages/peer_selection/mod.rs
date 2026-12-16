@@ -359,7 +359,7 @@ impl PeerSelection {
         let is_static = eff.external(Performance::is_static_peer(PeerCandidate::from(peer))).await;
         let now = eff.clock().await;
 
-        if let Some(bearer) = self.inbound_peers.remove(&peer) {
+        if let Some(bearer) = self.inbound_peers.get(&peer) {
             warn!(
                 protocols::peer_selection::peer::REMOVED,
                 peer,
@@ -368,7 +368,7 @@ impl PeerSelection {
                 is_static
             );
         }
-        if let Some(intent) = self.outbound_peers.remove(&peer) {
+        if let Some(intent) = self.outbound_peers.get(&peer) {
             let dialing = matches!(intent, OutboundIntent::Dialing { .. });
             warn!(
                 protocols::peer_selection::peer::REMOVED,
@@ -377,14 +377,16 @@ impl PeerSelection {
                 peer_state = format!("{intent:?}"),
                 is_static
             );
-            self.unbind_peer(&peer);
-            self.demoted_until.remove(&peer);
             if dialing {
+                self.outbound_peers.remove(&peer);
+                self.unbind_peer(&peer);
+                self.demoted_until.remove(&peer);
                 eff.send(&self.dialer, DialerMsg::Cancel(peer)).await;
             }
         }
 
-        eff.send(&self.manager, ManagerMessage::RemovePeer(peer)).await;
+        // The peer is cooling. The next round disconnects each bearer still tracked here, by id.
+        // A connection the view shows later is disconnected the same way.
         eff.external(Performance::peer_adversarial(PeerCandidate::from(peer), now)).await;
         let ban_period = if is_static { STATIC_PEER_BAN_PERIOD } else { self.peer_removal_cooldown };
         self.cooldowns.cooldown_until.insert(peer, now + ban_period);
@@ -1040,6 +1042,48 @@ impl PeerSelection {
         }
     }
 
+    /// A cooling peer still has a bearer this stage adopted from an earlier view.
+    fn cooling_disconnect_due(&self) -> bool {
+        let cooling = |peer: &Peer| self.cooldowns.is_cooling(peer);
+        self.inbound_peers.keys().any(cooling)
+            || self
+                .outbound_peers
+                .iter()
+                .any(|(peer, intent)| matches!(intent, OutboundIntent::Connected(_)) && cooling(peer))
+    }
+
+    /// Disconnect bearers of cooling peers by the id already tracked here.
+    ///
+    /// Used when this round has no fresh view. [`Self::reconcile`] covers ids the view shows,
+    /// including one that arrives after the ban.
+    async fn disconnect_cooling(&mut self, eff: &Effects<PeerSelectionMsg>, budget: &mut SendBudget) {
+        let mut bearers = Vec::new();
+        for (peer, bearer) in &self.inbound_peers {
+            if self.cooldowns.is_cooling(peer) {
+                bearers.push((*peer, bearer.id));
+            }
+        }
+        for (peer, intent) in &self.outbound_peers {
+            if let OutboundIntent::Connected(bearer) = intent
+                && self.cooldowns.is_cooling(peer)
+            {
+                bearers.push((*peer, bearer.id));
+            }
+        }
+        bearers.sort_by_key(|(_, conn_id)| *conn_id);
+        for (peer, conn_id) in bearers {
+            if self.disconnect_sent.contains(&conn_id) {
+                self.drop_bearer(peer, conn_id);
+                continue;
+            }
+            let manager = self.manager.clone();
+            if budget.send(eff, &manager, ManagerMessage::Disconnect(peer, conn_id)).await {
+                self.disconnect_sent.insert(conn_id);
+                self.drop_bearer(peer, conn_id);
+            }
+        }
+    }
+
     fn drop_bearer(&mut self, peer: Peer, conn_id: ConnectionId) {
         if self.inbound_peers.get(&peer).is_some_and(|bearer| bearer.id == conn_id) {
             self.inbound_peers.remove(&peer);
@@ -1204,6 +1248,7 @@ impl PeerSelection {
 
     fn due(&self, now: Instant, failures: &BTreeMap<PeerCandidate, Instant>) -> bool {
         self.cooldowns.cooldown_until.values().any(|until| *until <= now)
+            || self.cooling_disconnect_due()
             || self.dial_holdoff.values().any(|until| *until <= now)
             || failures.values().any(|until| *until <= now)
             || self.demoted_until.values().any(|until| *until <= now)
@@ -1331,6 +1376,9 @@ impl PeerSelection {
             }
         } else {
             self.expire_lost_dials(None, now, eff).await;
+            // The view generation did not move, so reconcile does not run. A ban still has to
+            // name the bearer it already tracked.
+            self.disconnect_cooling(eff, &mut budget).await;
             // Generation unchanged means the bearer set and remote temperature are unchanged.
             // A cold deadline that came due still closes from the last observation.
             self.consider_stored_cold(now, eff, &mut budget).await;
