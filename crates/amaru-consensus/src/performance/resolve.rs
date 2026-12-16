@@ -145,7 +145,7 @@ impl ExternalEffectAPI for QueryAlternativesEffect {
 
     fn run(self: Box<Self>, resources: Resources) -> BoxFuture<'static, Box<dyn SendData>> {
         let candidate = self.candidate.clone();
-        let alternatives = if let Some(peer) = candidate.as_peer() {
+        let alternatives = if let Some(peer) = literal_socket(&candidate) {
             vec![(NON_SRV_PRIORITY, peer)]
         } else {
             #[expect(clippy::expect_used)]
@@ -194,6 +194,25 @@ fn record(resources: &Resources, candidate: PeerCandidate, alternatives: Vec<(u1
         .get::<ResolutionsWriterResource>()
         .expect("ResolvePeerCandidate requires a ResolutionsWriterResource");
     installed.writer.record(candidate, alternatives);
+}
+
+/// The socket when `candidate` is already an address.
+///
+/// Host and SRV names return [`None`]. [`QueryAlternativesEffect`] uses this for
+/// its socket short-circuit and does not consult the resolutions table.
+pub fn literal_socket(candidate: &PeerCandidate) -> Option<Peer> {
+    match candidate {
+        PeerCandidate::Socket(peer) => Some(*peer),
+        PeerCandidate::Host { .. } | PeerCandidate::Srv { .. } => None,
+    }
+}
+
+/// Record one resolution into the installed table.
+///
+/// An empty list does not clear a previous row.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn record_resolution(resources: &Resources, candidate: PeerCandidate, alternatives: Vec<(u16, Peer)>) {
+    record(resources, candidate, alternatives);
 }
 
 #[cfg(test)]

@@ -14,16 +14,19 @@
 
 use std::{collections::BTreeSet, sync::Arc};
 
-use amaru_consensus::stages::{
-    adopt_chain::{self, AdoptChain},
-    block_source::{self, BlockSource},
-    fetch_blocks::{self, DownloadedBlock, FetchBlocks, FetchBlocksMsg},
-    forge_block::{self, AdoptedTip, ForgeBlock, ForgeBlockMsg},
-    mempool::{self, MempoolStageState},
-    peer_selection::{self, PeerSelection, PeerSelectionMsg},
-    select_chain::{self, SelectChain, SelectChainMsg},
-    track_peers::{self, TrackPeers, TrackPeersMsg},
-    validate_block::{self, ValidateBlock, ValidateBlockMsg},
+use amaru_consensus::{
+    performance::literal_socket,
+    stages::{
+        adopt_chain::{self, AdoptChain},
+        block_source::{self, BlockSource},
+        fetch_blocks::{self, DownloadedBlock, FetchBlocks, FetchBlocksMsg},
+        forge_block::{self, AdoptedTip, ForgeBlock, ForgeBlockMsg},
+        mempool::{self, MempoolStageState},
+        peer_selection::{self, PeerSelection, PeerSelectionMsg},
+        select_chain::{self, SelectChain, SelectChainMsg},
+        track_peers::{self, TrackPeers, TrackPeersMsg},
+        validate_block::{self, ValidateBlock, ValidateBlockMsg},
+    },
 };
 use amaru_kernel::{
     ConsensusParameters, EraHistory, GlobalParameters, HeaderHash, Peer, PeerCandidate, Point, ProtocolVersion,
@@ -92,7 +95,7 @@ pub fn build_stage_graph(
     let trace_context: TraceContext<INITIALIZE> = (&span).into();
     // Configured peers sit outside the upstream cap. Their sockets are also admitted as durable
     // inbounds above the soft downstream limit; the hard limit still counts them.
-    let static_sockets: BTreeSet<Peer> = static_peers.iter().filter_map(PeerCandidate::as_peer).collect();
+    let static_sockets: BTreeSet<Peer> = static_peers.iter().filter_map(literal_socket).collect();
     let peer_mailbox = peer_mailbox_size(
         config.target_upstream_peers,
         inbound_hard_limit(config.target_downstream_peers),
