@@ -2103,3 +2103,215 @@ fn a_cold_deadline_wakes_a_round_before_the_sweep() {
     assert_eq!(disconnects(&running), vec![(peer, conn_id)]);
     assert!(!ps_state(&running).inbound_peers.contains_key(&peer));
 }
+
+fn attempt_at(
+    peer: Peer,
+    attempts: u8,
+    first: amaru_pure_stage::Instant,
+    last: amaru_pure_stage::Instant,
+    sent_round: u64,
+) -> DisconnectAttempt {
+    DisconnectAttempt { peer, first_sent: first, attempts, last_sent: last, sent_round, reset_sent: false }
+}
+
+fn clock_before(secs: u64) -> amaru_pure_stage::Instant {
+    amaru_pure_stage::Instant::at_offset(
+        Duration::from_secs(SIM_INITIAL_CLOCK_SECS.saturating_sub(secs)),
+        start_in_era().relative_time,
+    )
+}
+
+#[test]
+fn a_lost_disconnect_is_sent_again_after_three_rounds() {
+    let peer = TestPrep::peer("8.8.8.1:1");
+    let conn_id = ConnectionId::initial();
+    let mut prep = test_prep(&[]);
+    prep.state.target_upstream_peers = 0;
+    prep.state.target_downstream_peers = 1;
+    prep.state.cooldowns.cooldown_until.insert(peer, sim_t0() + Duration::from_secs(60));
+    far_deadlines(&mut prep.state);
+    prep.scripted_view = Some(peer_view(
+        1,
+        vec![view_conn(peer, conn_id, ConnectionDirection::Inbound, MiniProtocolUse::None)],
+        BTreeMap::new(),
+    ));
+
+    let (mut running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Tick);
+    assert_eq!(disconnects(&running), vec![(peer, conn_id)]);
+
+    let started = running.now();
+    // Two later rounds are not enough. The send round itself does not count.
+    drive_until(&mut running, started + 2 * super::TICK_INTERVAL + Duration::from_millis(50));
+    assert_eq!(disconnects(&running), vec![(peer, conn_id)]);
+
+    drive_until(&mut running, started + 3 * super::TICK_INTERVAL + Duration::from_millis(50));
+    assert_eq!(disconnects(&running), vec![(peer, conn_id), (peer, conn_id)]);
+    let state = ps_state(&running);
+    let attempt = state.disconnect_sent.get(&conn_id).expect("attempt still tracked");
+    assert_eq!(attempt.attempts, 2);
+    assert!(!attempt.reset_sent);
+}
+
+#[test]
+fn a_cold_disconnect_is_sent_again_while_the_connection_stays_up() {
+    let peer = TestPrep::peer("8.8.8.6:6");
+    let conn_id = ConnectionId::initial();
+    let mut prep = test_prep(&[]);
+    prep.state.target_upstream_peers = 0;
+    prep.state.target_downstream_peers = 1;
+    far_deadlines(&mut prep.state);
+    let mut bearer = adopt(
+        &ViewConn::new(peer, conn_id, ConnectionDirection::Inbound, MiniProtocolUse::None).full_duplex(false).build(),
+        MiniProtocolUse::None,
+    );
+    bearer.remote_was_hot = true;
+    prep.state.inbound_peers.insert(peer, bearer);
+    prep.scripted_view = Some(peer_view(
+        1,
+        vec![
+            ViewConn::new(peer, conn_id, ConnectionDirection::Inbound, MiniProtocolUse::None)
+                .full_duplex(false)
+                .build(),
+        ],
+        BTreeMap::new(),
+    ));
+
+    let (mut running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Tick);
+    assert_eq!(disconnects(&running), vec![(peer, conn_id)]);
+    assert!(ps_state(&running).disconnect_sent.contains_key(&conn_id));
+    assert!(!ps_state(&running).inbound_peers.contains_key(&peer));
+
+    let started = running.now();
+    drive_until(&mut running, started + 2 * super::TICK_INTERVAL + Duration::from_millis(50));
+    assert_eq!(disconnects(&running), vec![(peer, conn_id)]);
+
+    drive_until(&mut running, started + 3 * super::TICK_INTERVAL + Duration::from_millis(50));
+    assert_eq!(disconnects(&running), vec![(peer, conn_id), (peer, conn_id)]);
+    let state = ps_state(&running);
+    let attempt = state.disconnect_sent.get(&conn_id).expect("attempt still tracked");
+    assert_eq!(attempt.attempts, 2);
+    assert!(!attempt.reset_sent);
+    assert!(!ps_state(&running).inbound_peers.contains_key(&peer), "a lost close is not adopted again");
+}
+
+#[test]
+fn a_lost_disconnect_is_sent_again_after_five_seconds() {
+    let peer = TestPrep::peer("8.8.8.2:2");
+    let conn_id = ConnectionId::initial();
+    let mut prep = test_prep(&[]);
+    prep.state.target_upstream_peers = 0;
+    prep.state.target_downstream_peers = 1;
+    prep.state.cooldowns.cooldown_until.insert(peer, sim_t0() + Duration::from_secs(60));
+    far_deadlines(&mut prep.state);
+    prep.state.disconnect_sent.insert(conn_id, attempt_at(peer, 1, clock_before(5), clock_before(5), u64::MAX));
+    prep.scripted_view = Some(peer_view(
+        1,
+        vec![view_conn(peer, conn_id, ConnectionDirection::Inbound, MiniProtocolUse::None)],
+        BTreeMap::new(),
+    ));
+
+    let (running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Tick);
+    assert_eq!(disconnects(&running), vec![(peer, conn_id)]);
+    let attempt = ps_state(&running).disconnect_sent.get(&conn_id).expect("attempt").clone();
+    assert_eq!(attempt.attempts, 2);
+    assert!(!attempt.reset_sent);
+    assert_eq!(counted_external::<amaru_protocols::network_effects::ResetEffect>(&running), 0);
+}
+
+#[test]
+fn a_disconnect_is_reset_once_after_three_attempts() {
+    let peer = TestPrep::peer("8.8.8.3:3");
+    let conn_id = ConnectionId::initial();
+    let mut prep = test_prep(&[]);
+    prep.state.target_upstream_peers = 0;
+    prep.state.target_downstream_peers = 1;
+    prep.state.cooldowns.cooldown_until.insert(peer, sim_t0() + Duration::from_secs(60));
+    far_deadlines(&mut prep.state);
+    prep.state.disconnect_sent.insert(conn_id, attempt_at(peer, 3, sim_t0(), sim_t0(), u64::MAX));
+    prep.scripted_view = Some(peer_view(
+        1,
+        vec![view_conn(peer, conn_id, ConnectionDirection::Inbound, MiniProtocolUse::None)],
+        BTreeMap::new(),
+    ));
+
+    let (mut running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Tick);
+    assert!(disconnects(&running).is_empty());
+    assert_eq!(counted_external::<amaru_protocols::network_effects::ResetEffect>(&running), 1);
+    assert!(ps_state(&running).disconnect_sent.get(&conn_id).expect("entry stays").reset_sent);
+
+    let after = running.now() + super::TICK_INTERVAL + Duration::from_millis(50);
+    drive_until(&mut running, after);
+    assert!(disconnects(&running).is_empty());
+    assert_eq!(counted_external::<amaru_protocols::network_effects::ResetEffect>(&running), 1);
+}
+
+#[test]
+fn a_disconnect_is_reset_once_after_fifteen_seconds() {
+    let peer = TestPrep::peer("8.8.8.4:4");
+    let conn_id = ConnectionId::initial();
+    let mut prep = test_prep(&[]);
+    prep.state.target_upstream_peers = 0;
+    prep.state.target_downstream_peers = 1;
+    prep.state.cooldowns.cooldown_until.insert(peer, sim_t0() + Duration::from_secs(60));
+    far_deadlines(&mut prep.state);
+    prep.state.disconnect_sent.insert(conn_id, attempt_at(peer, 1, clock_before(10), sim_t0(), u64::MAX));
+    prep.scripted_view = Some(peer_view(
+        1,
+        vec![view_conn(peer, conn_id, ConnectionDirection::Inbound, MiniProtocolUse::None)],
+        BTreeMap::new(),
+    ));
+
+    let (mut running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Tick);
+    assert!(disconnects(&running).is_empty(), "ten seconds is short of the reset");
+    assert_eq!(counted_external::<amaru_protocols::network_effects::ResetEffect>(&running), 0);
+
+    drive_until(&mut running, sim_t0() + Duration::from_secs(5) + Duration::from_millis(50));
+    assert!(disconnects(&running).is_empty());
+    assert_eq!(counted_external::<amaru_protocols::network_effects::ResetEffect>(&running), 1);
+    let state = ps_state(&running);
+    let attempt = state.disconnect_sent.get(&conn_id).expect("entry stays");
+    assert_eq!(attempt.attempts, 1);
+    assert!(attempt.reset_sent);
+}
+
+#[test]
+fn an_id_that_leaves_the_view_is_not_retried() {
+    let peer = TestPrep::peer("8.8.8.5:5");
+    let conn_id = ConnectionId::initial();
+    let mut prep = test_prep(&[]);
+    prep.state.target_upstream_peers = 0;
+    prep.state.target_downstream_peers = 1;
+    far_deadlines(&mut prep.state);
+    prep.state.disconnect_sent.insert(conn_id, attempt_at(peer, 1, clock_before(5), clock_before(5), u64::MAX));
+    prep.scripted_view = Some(peer_view(1, Vec::new(), BTreeMap::new()));
+
+    let (running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Tick);
+    assert!(disconnects(&running).is_empty());
+    assert_eq!(counted_external::<amaru_protocols::network_effects::ResetEffect>(&running), 0);
+    assert!(ps_state(&running).disconnect_sent.is_empty());
+}
+
+#[test]
+fn a_deferred_disconnect_retry_is_not_an_attempt() {
+    let peer = TestPrep::peer("8.8.8.6:6");
+    let conn_id = ConnectionId::initial();
+    let mut prep = test_prep(&[]);
+    prep.state.target_upstream_peers = 0;
+    prep.state.target_downstream_peers = 0;
+    prep.state.cooldowns.cooldown_until.insert(peer, sim_t0() + Duration::from_secs(60));
+    far_deadlines(&mut prep.state);
+    prep.state.disconnect_sent.insert(conn_id, attempt_at(peer, 1, clock_before(5), clock_before(5), u64::MAX));
+    prep.scripted_view = Some(peer_view(
+        1,
+        vec![view_conn(peer, conn_id, ConnectionDirection::Inbound, MiniProtocolUse::None)],
+        BTreeMap::new(),
+    ));
+
+    let (running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Tick);
+    assert!(disconnects(&running).is_empty());
+    let state = ps_state(&running);
+    let attempt = state.disconnect_sent.get(&conn_id).expect("attempt");
+    assert_eq!(attempt.attempts, 1);
+    assert_eq!(attempt.sent_round, u64::MAX);
+    assert!(!attempt.reset_sent);
+}
