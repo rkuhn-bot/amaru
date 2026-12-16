@@ -38,7 +38,7 @@ use std::{
 use amaru_kernel::{Peer, PeerCandidate};
 use amaru_observability::{info, warn};
 use amaru_ouroboros::{
-    LookupResult, NON_SRV_PRIORITY, PeerResolutions, ResolutionTime, ResolutionsWriter, ResolverResource,
+    LookupResult, NON_SRV_PRIORITY, PeerResolutions, ResolutionTime, ResolutionsWriter, ResolverAdmit, ResolverResource,
 };
 use amaru_pure_stage::{BoxFuture, DurationDist, ExternalEffectAPI, Instant, Resources, SendData};
 
@@ -129,7 +129,7 @@ impl ExternalEffectAPI for ResolvePeerCandidate {
 
     fn run(self: Box<Self>, resources: Resources) -> BoxFuture<'static, Box<dyn SendData>> {
         self.wrap(|this| async move {
-            let lookup = lookup(&resources, &this.candidate).await;
+            let lookup = lookup(&resources, &this.candidate, this.origin).await;
             let peer = lookup.alternatives.first().map(|(_, peer)| *peer);
             if let Some(peer) = peer {
                 info!(
@@ -155,7 +155,9 @@ impl ExternalEffectAPI for ResolvePeerCandidate {
 ///
 /// Static and dynamic names use the same delay. Ledger peer selection in
 /// Haskell does not keep a per-name backoff for dynamic names; this is the
-/// delay already applied to both.
+/// delay already applied to both. A host lookup that has already failed is
+/// answered from the resolver cache for longer than this, so asking again
+/// does not call `getaddrinfo` until that cache expires.
 pub const RESOLUTION_RETRY_DELAY: Duration = Duration::from_secs(30);
 
 /// Failure deadlines still stored for every candidate, including expired ones.
@@ -324,13 +326,14 @@ impl ExternalEffectAPI for QueryCandidateNamesEffect {
     }
 }
 
-async fn lookup(resources: &Resources, candidate: &PeerCandidate) -> LookupResult {
+async fn lookup(resources: &Resources, candidate: &PeerCandidate, origin: PeerSource) -> LookupResult {
     // Drop the resource-map guard before the lookup. Holding it across the
     // await would serialize every other resource.
     #[expect(clippy::expect_used)]
     let resolver =
         resources.get::<ResolverResource>().expect("ResolvePeerCandidate requires a ResolverResource").clone();
-    resolver.resolve(candidate).await
+    let admit = if origin == PeerSource::Static { ResolverAdmit::Reserved } else { ResolverAdmit::General };
+    resolver.resolve_for(candidate, admit).await
 }
 
 fn resolution_time(at: Instant) -> ResolutionTime {
