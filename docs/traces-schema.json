@@ -9357,12 +9357,16 @@
         "peer": {
           "type": "string"
         },
+        "candidate": {
+          "type": "string"
+        },
         "was_banned": {
           "type": "boolean"
         }
       },
       "required": [
         "peer",
+        "candidate",
         "was_banned"
       ],
       "optional": [],
@@ -9432,6 +9436,9 @@
         "peer": {
           "type": "string"
         },
+        "candidate": {
+          "type": "string"
+        },
         "conn_id": {
           "type": "integer"
         },
@@ -9447,6 +9454,7 @@
       },
       "required": [
         "peer",
+        "candidate",
         "conn_id",
         "direction",
         "full_duplex",
@@ -9495,6 +9503,9 @@
         "peer": {
           "type": "string"
         },
+        "candidate": {
+          "type": "string"
+        },
         "conn_id": {
           "type": "integer"
         },
@@ -9507,6 +9518,7 @@
       },
       "required": [
         "peer",
+        "candidate",
         "conn_id",
         "direction"
       ],
