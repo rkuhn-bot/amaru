@@ -1,0 +1,5056 @@
+{
+  "schema": "amaru-deadlock-graph/v1",
+  "name": "amaru-node",
+  "freshNames": true,
+  "compatibility": "all",
+  "templates": [
+    {
+      "name": "manager",
+      "multiplicity": "one",
+      "capacity": 190,
+      "priorityCapacity": 10,
+      "priorityBound": 1,
+      "states": [
+        "idle"
+      ],
+      "initial": "idle",
+      "terminable": false,
+      "untimedPeer": false,
+      "mustFit": true
+    },
+    {
+      "name": "peer_selection",
+      "multiplicity": "one",
+      "capacity": 190,
+      "priorityCapacity": 10,
+      "priorityBound": 1,
+      "states": [
+        "idle"
+      ],
+      "initial": "idle",
+      "terminable": false,
+      "untimedPeer": false,
+      "mustFit": true
+    },
+    {
+      "name": "ledger_check",
+      "multiplicity": "one",
+      "capacity": 10,
+      "priorityCapacity": 10,
+      "priorityBound": 1,
+      "states": [
+        "idle"
+      ],
+      "initial": "idle",
+      "terminable": false,
+      "untimedPeer": false,
+      "mustFit": true
+    },
+    {
+      "name": "track_peers",
+      "multiplicity": "one",
+      "capacity": 10,
+      "priorityCapacity": 10,
+      "priorityBound": 1,
+      "states": [
+        "idle"
+      ],
+      "initial": "idle",
+      "terminable": false,
+      "untimedPeer": false,
+      "mustFit": true
+    },
+    {
+      "name": "select_chain",
+      "multiplicity": "one",
+      "capacity": 10,
+      "priorityCapacity": 10,
+      "priorityBound": 0,
+      "states": [
+        "holding",
+        "idle"
+      ],
+      "initial": "holding",
+      "terminable": false,
+      "untimedPeer": false,
+      "mustFit": true
+    },
+    {
+      "name": "fetch_blocks",
+      "multiplicity": "one",
+      "capacity": 10,
+      "priorityCapacity": 10,
+      "priorityBound": 2,
+      "states": [
+        "idle",
+        "fetching"
+      ],
+      "initial": "idle",
+      "terminable": false,
+      "untimedPeer": false,
+      "mustFit": true
+    },
+    {
+      "name": "cleanup_replies",
+      "multiplicity": "one",
+      "capacity": 10,
+      "priorityCapacity": 10,
+      "priorityBound": 0,
+      "states": [
+        "idle"
+      ],
+      "initial": "idle",
+      "terminable": false,
+      "untimedPeer": false,
+      "mustFit": true
+    },
+    {
+      "name": "validate_block",
+      "multiplicity": "one",
+      "capacity": 10,
+      "priorityCapacity": 10,
+      "priorityBound": 0,
+      "states": [
+        "idle"
+      ],
+      "initial": "idle",
+      "terminable": false,
+      "untimedPeer": false,
+      "mustFit": true
+    },
+    {
+      "name": "adopt_chain",
+      "multiplicity": "one",
+      "capacity": 10,
+      "priorityCapacity": 10,
+      "priorityBound": 0,
+      "states": [
+        "idle"
+      ],
+      "initial": "idle",
+      "terminable": false,
+      "untimedPeer": false,
+      "mustFit": true
+    },
+    {
+      "name": "mempool",
+      "multiplicity": "one",
+      "capacity": 10,
+      "priorityCapacity": 10,
+      "priorityBound": 0,
+      "states": [
+        "idle"
+      ],
+      "initial": "idle",
+      "terminable": false,
+      "untimedPeer": false,
+      "mustFit": true
+    },
+    {
+      "name": "block_source",
+      "multiplicity": "one",
+      "capacity": 10,
+      "priorityCapacity": 10,
+      "priorityBound": 0,
+      "states": [
+        "idle"
+      ],
+      "initial": "idle",
+      "terminable": false,
+      "untimedPeer": false,
+      "mustFit": true
+    },
+    {
+      "name": "forge_block",
+      "multiplicity": "one",
+      "capacity": 10,
+      "priorityCapacity": 10,
+      "priorityBound": 1,
+      "states": [
+        "idle"
+      ],
+      "initial": "idle",
+      "terminable": false,
+      "untimedPeer": false,
+      "mustFit": true
+    },
+    {
+      "name": "connector",
+      "multiplicity": "one",
+      "capacity": 10,
+      "priorityCapacity": 10,
+      "priorityBound": 0,
+      "states": [
+        "idle"
+      ],
+      "initial": "idle",
+      "terminable": false,
+      "untimedPeer": false,
+      "mustFit": true
+    },
+    {
+      "name": "connect_worker",
+      "multiplicity": "one",
+      "capacity": 10,
+      "priorityCapacity": 10,
+      "priorityBound": 0,
+      "states": [
+        "idle"
+      ],
+      "initial": "idle",
+      "terminable": false,
+      "untimedPeer": false,
+      "mustFit": true
+    },
+    {
+      "name": "accept",
+      "multiplicity": "one",
+      "capacity": 10,
+      "priorityCapacity": 10,
+      "priorityBound": 1,
+      "states": [
+        "idle"
+      ],
+      "initial": "idle",
+      "terminable": true,
+      "untimedPeer": true,
+      "mustFit": true
+    },
+    {
+      "name": "connection",
+      "multiplicity": "perPeer",
+      "capacity": 10,
+      "priorityCapacity": 10,
+      "priorityBound": 5,
+      "states": [
+        "initial",
+        "handshake",
+        "established"
+      ],
+      "initial": "initial",
+      "terminable": true,
+      "untimedPeer": false,
+      "mustFit": true,
+      "subtree": "conn",
+      "supervisor": "manager"
+    },
+    {
+      "name": "mux",
+      "multiplicity": "perPeer",
+      "capacity": 24,
+      "priorityCapacity": 10,
+      "priorityBound": 0,
+      "states": [
+        "live"
+      ],
+      "initial": "live",
+      "terminable": true,
+      "untimedPeer": false,
+      "mustFit": true,
+      "subtree": "conn",
+      "supervisor": "manager"
+    },
+    {
+      "name": "reader",
+      "multiplicity": "perPeer",
+      "capacity": 10,
+      "priorityCapacity": 10,
+      "priorityBound": 0,
+      "states": [
+        "live"
+      ],
+      "initial": "live",
+      "terminable": true,
+      "untimedPeer": true,
+      "mustFit": true,
+      "subtree": "conn",
+      "supervisor": "manager"
+    },
+    {
+      "name": "writer",
+      "multiplicity": "perPeer",
+      "capacity": 10,
+      "priorityCapacity": 10,
+      "priorityBound": 0,
+      "states": [
+        "live"
+      ],
+      "initial": "live",
+      "terminable": true,
+      "untimedPeer": false,
+      "mustFit": true,
+      "subtree": "conn",
+      "supervisor": "manager",
+      "timeoutKills": true
+    },
+    {
+      "name": "handshake_i",
+      "multiplicity": "perPeer",
+      "capacity": 10,
+      "priorityCapacity": 10,
+      "priorityBound": 1,
+      "states": [
+        "propose",
+        "confirm",
+        "done"
+      ],
+      "initial": "propose",
+      "terminable": true,
+      "untimedPeer": false,
+      "mustFit": true,
+      "subtree": "conn",
+      "supervisor": "manager"
+    },
+    {
+      "name": "handshake_r",
+      "multiplicity": "perPeer",
+      "capacity": 10,
+      "priorityCapacity": 10,
+      "priorityBound": 1,
+      "states": [
+        "init",
+        "propose",
+        "confirm",
+        "done"
+      ],
+      "initial": "init",
+      "terminable": true,
+      "untimedPeer": false,
+      "mustFit": true,
+      "subtree": "conn",
+      "supervisor": "manager"
+    },
+    {
+      "name": "chainsync_i",
+      "multiplicity": "perPeer",
+      "capacity": 14,
+      "priorityCapacity": 10,
+      "priorityBound": 0,
+      "states": [
+        "live",
+        "done"
+      ],
+      "initial": "live",
+      "terminable": true,
+      "untimedPeer": false,
+      "mustFit": true,
+      "subtree": "conn",
+      "supervisor": "manager"
+    },
+    {
+      "name": "chainsync_r",
+      "multiplicity": "perPeer",
+      "capacity": 10,
+      "priorityCapacity": 10,
+      "priorityBound": 0,
+      "states": [
+        "live",
+        "done"
+      ],
+      "initial": "live",
+      "terminable": true,
+      "untimedPeer": false,
+      "mustFit": true,
+      "subtree": "conn",
+      "supervisor": "manager"
+    },
+    {
+      "name": "blockfetch_i",
+      "multiplicity": "perPeer",
+      "capacity": 10,
+      "priorityCapacity": 10,
+      "priorityBound": 1,
+      "states": [
+        "live",
+        "done"
+      ],
+      "initial": "live",
+      "terminable": true,
+      "untimedPeer": false,
+      "mustFit": true,
+      "subtree": "conn",
+      "supervisor": "manager"
+    },
+    {
+      "name": "blockfetch_r",
+      "multiplicity": "perPeer",
+      "capacity": 10,
+      "priorityCapacity": 10,
+      "priorityBound": 0,
+      "states": [
+        "live",
+        "done"
+      ],
+      "initial": "live",
+      "terminable": true,
+      "untimedPeer": false,
+      "mustFit": true,
+      "subtree": "conn",
+      "supervisor": "manager"
+    },
+    {
+      "name": "txsub_i",
+      "multiplicity": "perPeer",
+      "capacity": 10,
+      "priorityCapacity": 10,
+      "priorityBound": 0,
+      "states": [
+        "live",
+        "done"
+      ],
+      "initial": "live",
+      "terminable": true,
+      "untimedPeer": false,
+      "mustFit": true,
+      "subtree": "conn",
+      "supervisor": "manager"
+    },
+    {
+      "name": "txsub_r",
+      "multiplicity": "perPeer",
+      "capacity": 10,
+      "priorityCapacity": 10,
+      "priorityBound": 1,
+      "states": [
+        "live",
+        "done"
+      ],
+      "initial": "live",
+      "terminable": true,
+      "untimedPeer": false,
+      "mustFit": true,
+      "subtree": "conn",
+      "supervisor": "manager"
+    },
+    {
+      "name": "keepalive_i",
+      "multiplicity": "perPeer",
+      "capacity": 10,
+      "priorityCapacity": 10,
+      "priorityBound": 1,
+      "states": [
+        "live",
+        "done"
+      ],
+      "initial": "live",
+      "terminable": true,
+      "untimedPeer": false,
+      "mustFit": true,
+      "subtree": "conn",
+      "supervisor": "manager"
+    },
+    {
+      "name": "keepalive_r",
+      "multiplicity": "perPeer",
+      "capacity": 10,
+      "priorityCapacity": 10,
+      "priorityBound": 0,
+      "states": [
+        "live",
+        "done"
+      ],
+      "initial": "live",
+      "terminable": true,
+      "untimedPeer": false,
+      "mustFit": true,
+      "subtree": "conn",
+      "supervisor": "manager"
+    },
+    {
+      "name": "peer_sharing_i",
+      "multiplicity": "perPeer",
+      "capacity": 10,
+      "priorityCapacity": 10,
+      "priorityBound": 1,
+      "states": [
+        "live",
+        "done"
+      ],
+      "initial": "live",
+      "terminable": true,
+      "untimedPeer": false,
+      "mustFit": true,
+      "subtree": "conn",
+      "supervisor": "manager"
+    },
+    {
+      "name": "peer_sharing_r",
+      "multiplicity": "perPeer",
+      "capacity": 10,
+      "priorityCapacity": 10,
+      "priorityBound": 0,
+      "states": [
+        "live",
+        "done"
+      ],
+      "initial": "live",
+      "terminable": true,
+      "untimedPeer": false,
+      "mustFit": true,
+      "subtree": "conn",
+      "supervisor": "manager"
+    },
+    {
+      "name": "done_trap",
+      "multiplicity": "perPeer",
+      "capacity": 10,
+      "priorityCapacity": 10,
+      "priorityBound": 0,
+      "states": [
+        "live"
+      ],
+      "initial": "live",
+      "terminable": true,
+      "untimedPeer": false,
+      "mustFit": true,
+      "subtree": "conn",
+      "supervisor": "manager"
+    }
+  ],
+  "edges": [
+    {
+      "src": "accept",
+      "srcState": "idle",
+      "dst": "accept",
+      "kind": "nonBlocking",
+      "reliability": "reliable",
+      "effect": "peer",
+      "label": "Accept",
+      "scope": "intra",
+      "occupancy": 0,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "connect_worker",
+      "srcState": "idle",
+      "dst": "connect_worker",
+      "kind": "nonBlocking",
+      "reliability": "reliable",
+      "effect": "peer",
+      "label": "Connect",
+      "scope": "intra",
+      "occupancy": 0,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "reader",
+      "srcState": "live",
+      "dst": "reader",
+      "kind": "nonBlocking",
+      "reliability": "reliable",
+      "effect": "peer",
+      "label": "Recv",
+      "scope": "intra",
+      "occupancy": 0,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "writer",
+      "srcState": "live",
+      "dst": "writer",
+      "kind": "nonBlocking",
+      "reliability": "reliable",
+      "effect": "peer",
+      "label": "Send",
+      "scope": "intra",
+      "occupancy": 0,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "manager",
+      "srcState": "idle",
+      "dst": "connector",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "Connect",
+      "scope": "intra",
+      "occupancy": 50,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "connector",
+      "srcState": "idle",
+      "dst": "manager",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "ConnectionResult",
+      "scope": "intra",
+      "occupancy": 10,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "connector",
+      "srcState": "idle",
+      "dst": "connect_worker",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "Job",
+      "scope": "intra",
+      "occupancy": 10,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "connect_worker",
+      "srcState": "idle",
+      "dst": "connector",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "WorkerDone",
+      "scope": "intra",
+      "occupancy": 10,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "manager",
+      "srcState": "idle",
+      "dst": "accept",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "PullAccept",
+      "scope": "intra",
+      "occupancy": 1,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "accept",
+      "srcState": "idle",
+      "dst": "manager",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "Accepted",
+      "scope": "intra",
+      "occupancy": 1,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "peer_selection",
+      "srcState": "idle",
+      "dst": "manager",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "AddPeer",
+      "scope": "intra",
+      "occupancy": 50,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "peer_selection",
+      "srcState": "idle",
+      "dst": "manager",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "Disconnect",
+      "scope": "intra",
+      "occupancy": 50,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "peer_selection",
+      "srcState": "idle",
+      "dst": "manager",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "SetLocalUse",
+      "scope": "intra",
+      "occupancy": 50,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "peer_selection",
+      "srcState": "idle",
+      "dst": "manager",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "RemovePeer",
+      "scope": "intra",
+      "occupancy": 1,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "peer_selection",
+      "srcState": "idle",
+      "dst": "manager",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "RememberStatic",
+      "scope": "intra",
+      "occupancy": 1,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "peer_selection",
+      "srcState": "idle",
+      "dst": "manager",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "ForgetStatic",
+      "scope": "intra",
+      "occupancy": 1,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "peer_selection",
+      "srcState": "idle",
+      "dst": "ledger_check",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "Tick",
+      "scope": "intra",
+      "occupancy": 1,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "track_peers",
+      "srcState": "idle",
+      "dst": "select_chain",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "TipFromUpstream",
+      "scope": "intra",
+      "occupancy": 11,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "track_peers",
+      "srcState": "idle",
+      "dst": "peer_selection",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "Adversarial",
+      "scope": "intra",
+      "occupancy": 191,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "track_peers",
+      "srcState": "idle",
+      "dst": "chainsync_i",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "RequestNext",
+      "scope": "coreInst",
+      "occupancy": 10,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "track_peers",
+      "srcState": "idle",
+      "dst": "chainsync_i",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "Done",
+      "scope": "coreInst",
+      "occupancy": 1,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "select_chain",
+      "srcState": "holding",
+      "dst": "fetch_blocks",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "NewTip",
+      "scope": "intra",
+      "occupancy": 1,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "fetch_blocks",
+      "srcState": "idle",
+      "dst": "select_chain",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "FetchNextFrom",
+      "scope": "intra",
+      "occupancy": 1,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "fetch_blocks",
+      "srcState": "fetching",
+      "dst": "validate_block",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "DownloadedBlock",
+      "scope": "intra",
+      "occupancy": 11,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "fetch_blocks",
+      "srcState": "fetching",
+      "dst": "manager",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "FetchBlocks",
+      "scope": "intra",
+      "occupancy": 1,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "fetch_blocks",
+      "srcState": "fetching",
+      "dst": "peer_selection",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "Adversarial",
+      "scope": "intra",
+      "occupancy": 1,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "cleanup_replies",
+      "srcState": "idle",
+      "dst": "fetch_blocks",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "Block",
+      "scope": "intra",
+      "occupancy": 25,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "cleanup_replies",
+      "srcState": "idle",
+      "dst": "fetch_blocks",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "NoBlocks",
+      "scope": "intra",
+      "occupancy": 1,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "cleanup_replies",
+      "srcState": "idle",
+      "dst": "fetch_blocks",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "NoPeersAvailable",
+      "scope": "intra",
+      "occupancy": 1,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "cleanup_replies",
+      "srcState": "idle",
+      "dst": "fetch_blocks",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "PeersAsked",
+      "scope": "intra",
+      "occupancy": 1,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "cleanup_replies",
+      "srcState": "idle",
+      "dst": "block_source",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "BlockReceived",
+      "scope": "intra",
+      "occupancy": 25,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "cleanup_replies",
+      "srcState": "idle",
+      "dst": "peer_selection",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "Adversarial",
+      "scope": "intra",
+      "occupancy": 1,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "validate_block",
+      "srcState": "idle",
+      "dst": "select_chain",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "BlockValidationResult",
+      "scope": "intra",
+      "occupancy": 1,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "validate_block",
+      "srcState": "idle",
+      "dst": "block_source",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "Validation",
+      "scope": "intra",
+      "occupancy": 1,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "validate_block",
+      "srcState": "idle",
+      "dst": "adopt_chain",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "Adopted",
+      "scope": "intra",
+      "occupancy": 1,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "adopt_chain",
+      "srcState": "idle",
+      "dst": "mempool",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "NewTip",
+      "scope": "intra",
+      "occupancy": 1,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "adopt_chain",
+      "srcState": "idle",
+      "dst": "manager",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "NewTip",
+      "scope": "intra",
+      "occupancy": 1,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "adopt_chain",
+      "srcState": "idle",
+      "dst": "block_source",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "AdoptedTip",
+      "scope": "intra",
+      "occupancy": 1,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "adopt_chain",
+      "srcState": "idle",
+      "dst": "forge_block",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "AdoptedTip",
+      "scope": "intra",
+      "occupancy": 1,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "forge_block",
+      "srcState": "idle",
+      "dst": "select_chain",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "TipFromUpstream",
+      "scope": "intra",
+      "occupancy": 1,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "block_source",
+      "srcState": "idle",
+      "dst": "peer_selection",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "Adversarial",
+      "scope": "intra",
+      "occupancy": 180,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "manager",
+      "srcState": "idle",
+      "dst": "connection",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "Initialize",
+      "scope": "coreInst",
+      "occupancy": 11,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "manager",
+      "srcState": "idle",
+      "dst": "connection",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "Disconnect",
+      "scope": "coreInst",
+      "occupancy": 180,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "manager",
+      "srcState": "idle",
+      "dst": "connection",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "FetchBlocks",
+      "scope": "coreInst",
+      "occupancy": 50,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "manager",
+      "srcState": "idle",
+      "dst": "connection",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "NewTip",
+      "scope": "coreInst",
+      "occupancy": 180,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "manager",
+      "srcState": "idle",
+      "dst": "connection",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "SetLocalUse",
+      "scope": "coreInst",
+      "occupancy": 180,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "connection",
+      "srcState": "established",
+      "dst": "manager",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "call",
+      "label": "HandshakeComplete",
+      "scope": "coreInst",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": true
+    },
+    {
+      "src": "connection",
+      "srcState": "established",
+      "dst": "track_peers",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "Terminated",
+      "scope": "coreInst",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "connection",
+      "srcState": "handshake",
+      "dst": "mux",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "Register",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "connection",
+      "srcState": "established",
+      "dst": "mux",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "Register",
+      "scope": "cross",
+      "occupancy": {
+        "a": 12,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "connection",
+      "srcState": "established",
+      "dst": "chainsync_r",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "NewTip",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "connection",
+      "srcState": "established",
+      "dst": "blockfetch_i",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "Fetch",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "connection",
+      "srcState": "established",
+      "dst": "chainsync_i",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "Done",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "connection",
+      "srcState": "established",
+      "dst": "blockfetch_i",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "Close",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "connection",
+      "srcState": "established",
+      "dst": "txsub_i",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "Close",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "connection",
+      "srcState": "established",
+      "dst": "keepalive_i",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "Close",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "connection",
+      "srcState": "established",
+      "dst": "peer_sharing_i",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "Close",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "handshake_i",
+      "srcState": "confirm",
+      "dst": "mux",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "call",
+      "label": "Send",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": true
+    },
+    {
+      "src": "handshake_i",
+      "srcState": "confirm",
+      "dst": "mux",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "WantNext",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "handshake_i",
+      "srcState": "done",
+      "dst": "connection",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "Handshake",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "handshake_r",
+      "srcState": "propose",
+      "dst": "mux",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "WantNext",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "handshake_r",
+      "srcState": "done",
+      "dst": "mux",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "call",
+      "label": "Send",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": true
+    },
+    {
+      "src": "handshake_r",
+      "srcState": "done",
+      "dst": "connection",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "Handshake",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "chainsync_i",
+      "srcState": "live",
+      "dst": "mux",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "WantNext",
+      "scope": "cross",
+      "occupancy": {
+        "a": 10,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "chainsync_i",
+      "srcState": "live",
+      "dst": "mux",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "call",
+      "label": "Send",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": true
+    },
+    {
+      "src": "chainsync_r",
+      "srcState": "live",
+      "dst": "mux",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "WantNext",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "chainsync_r",
+      "srcState": "live",
+      "dst": "mux",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "call",
+      "label": "Send",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": true
+    },
+    {
+      "src": "blockfetch_i",
+      "srcState": "live",
+      "dst": "mux",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "WantNext",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "blockfetch_i",
+      "srcState": "live",
+      "dst": "mux",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "call",
+      "label": "Send",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": true
+    },
+    {
+      "src": "blockfetch_r",
+      "srcState": "live",
+      "dst": "mux",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "WantNext",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "blockfetch_r",
+      "srcState": "live",
+      "dst": "mux",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "call",
+      "label": "Send",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": true
+    },
+    {
+      "src": "txsub_i",
+      "srcState": "live",
+      "dst": "mux",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "WantNext",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "txsub_i",
+      "srcState": "live",
+      "dst": "mux",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "call",
+      "label": "Send",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": true
+    },
+    {
+      "src": "txsub_r",
+      "srcState": "live",
+      "dst": "mux",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "WantNext",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "txsub_r",
+      "srcState": "live",
+      "dst": "mux",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "call",
+      "label": "Send",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": true
+    },
+    {
+      "src": "keepalive_i",
+      "srcState": "live",
+      "dst": "mux",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "WantNext",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "keepalive_i",
+      "srcState": "live",
+      "dst": "mux",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "call",
+      "label": "Send",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": true
+    },
+    {
+      "src": "keepalive_r",
+      "srcState": "live",
+      "dst": "mux",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "WantNext",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "keepalive_r",
+      "srcState": "live",
+      "dst": "mux",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "call",
+      "label": "Send",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": true
+    },
+    {
+      "src": "peer_sharing_i",
+      "srcState": "live",
+      "dst": "mux",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "WantNext",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "peer_sharing_i",
+      "srcState": "live",
+      "dst": "mux",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "call",
+      "label": "Send",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": true
+    },
+    {
+      "src": "peer_sharing_r",
+      "srcState": "live",
+      "dst": "mux",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "WantNext",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "peer_sharing_r",
+      "srcState": "live",
+      "dst": "mux",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "call",
+      "label": "Send",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": true
+    },
+    {
+      "src": "mux",
+      "srcState": "live",
+      "dst": "handshake_i",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "FromNetwork",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "mux",
+      "srcState": "live",
+      "dst": "handshake_i",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "Registered",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "mux",
+      "srcState": "live",
+      "dst": "handshake_r",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "FromNetwork",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "mux",
+      "srcState": "live",
+      "dst": "handshake_r",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "Registered",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "mux",
+      "srcState": "live",
+      "dst": "chainsync_i",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "FromNetwork",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "mux",
+      "srcState": "live",
+      "dst": "chainsync_i",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "Registered",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "mux",
+      "srcState": "live",
+      "dst": "chainsync_r",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "FromNetwork",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "mux",
+      "srcState": "live",
+      "dst": "chainsync_r",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "Registered",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "mux",
+      "srcState": "live",
+      "dst": "blockfetch_i",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "FromNetwork",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "mux",
+      "srcState": "live",
+      "dst": "blockfetch_i",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "Registered",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "mux",
+      "srcState": "live",
+      "dst": "blockfetch_r",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "FromNetwork",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "mux",
+      "srcState": "live",
+      "dst": "blockfetch_r",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "Registered",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "mux",
+      "srcState": "live",
+      "dst": "txsub_i",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "FromNetwork",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "mux",
+      "srcState": "live",
+      "dst": "txsub_i",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "Registered",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "mux",
+      "srcState": "live",
+      "dst": "txsub_r",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "FromNetwork",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "mux",
+      "srcState": "live",
+      "dst": "txsub_r",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "Registered",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "mux",
+      "srcState": "live",
+      "dst": "keepalive_i",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "FromNetwork",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "mux",
+      "srcState": "live",
+      "dst": "keepalive_i",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "Registered",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "mux",
+      "srcState": "live",
+      "dst": "keepalive_r",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "FromNetwork",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "mux",
+      "srcState": "live",
+      "dst": "keepalive_r",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "Registered",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "mux",
+      "srcState": "live",
+      "dst": "peer_sharing_i",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "FromNetwork",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "mux",
+      "srcState": "live",
+      "dst": "peer_sharing_i",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "Registered",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "mux",
+      "srcState": "live",
+      "dst": "peer_sharing_r",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "FromNetwork",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "mux",
+      "srcState": "live",
+      "dst": "peer_sharing_r",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "Registered",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "mux",
+      "srcState": "live",
+      "dst": "done_trap",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "FromNetwork",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "mux",
+      "srcState": "live",
+      "dst": "done_trap",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "Registered",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "mux",
+      "srcState": "live",
+      "dst": "reader",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "Read",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "mux",
+      "srcState": "live",
+      "dst": "writer",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "OutgoingSdu",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "reader",
+      "srcState": "live",
+      "dst": "mux",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "FromNetwork",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "writer",
+      "srcState": "live",
+      "dst": "mux",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "Written",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "blockfetch_i",
+      "srcState": "live",
+      "dst": "cleanup_replies",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "Block",
+      "scope": "coreInst",
+      "occupancy": {
+        "a": 25,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "blockfetch_i",
+      "srcState": "live",
+      "dst": "cleanup_replies",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "NoBlocks",
+      "scope": "coreInst",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "blockfetch_i",
+      "srcState": "live",
+      "dst": "cleanup_replies",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "NoPeersAvailable",
+      "scope": "coreInst",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "blockfetch_i",
+      "srcState": "live",
+      "dst": "cleanup_replies",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "PeersAsked",
+      "scope": "coreInst",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "blockfetch_i",
+      "srcState": "done",
+      "dst": "cleanup_replies",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "Done",
+      "scope": "coreInst",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "chainsync_i",
+      "srcState": "live",
+      "dst": "track_peers",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "FromUpstream",
+      "scope": "coreInst",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "chainsync_r",
+      "srcState": "live",
+      "dst": "connection",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "RemoteUse",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "blockfetch_r",
+      "srcState": "live",
+      "dst": "connection",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "RemoteUse",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "txsub_r",
+      "srcState": "live",
+      "dst": "connection",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "RemoteUse",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "keepalive_r",
+      "srcState": "live",
+      "dst": "connection",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "RemoteUse",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "peer_sharing_r",
+      "srcState": "live",
+      "dst": "connection",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "RemoteUse",
+      "scope": "cross",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "txsub_i",
+      "srcState": "live",
+      "dst": "mempool",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "WaitForAtLeast",
+      "scope": "coreInst",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "txsub_r",
+      "srcState": "live",
+      "dst": "mempool",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "call",
+      "label": "InsertBatch",
+      "scope": "coreInst",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": true
+    },
+    {
+      "src": "txsub_r",
+      "srcState": "live",
+      "dst": "mempool",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "SubscribeCapacity",
+      "scope": "coreInst",
+      "occupancy": {
+        "a": 1,
+        "b": 0
+      },
+      "repliesInDequeue": false
+    },
+    {
+      "src": "mempool",
+      "srcState": "idle",
+      "dst": "txsub_i",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "WaitReached",
+      "scope": "coreInst",
+      "occupancy": 180,
+      "repliesInDequeue": false
+    },
+    {
+      "src": "mempool",
+      "srcState": "idle",
+      "dst": "txsub_r",
+      "kind": "blocking",
+      "reliability": "reliable",
+      "effect": "send",
+      "label": "CapacityAvailable",
+      "scope": "coreInst",
+      "occupancy": 180,
+      "repliesInDequeue": false
+    }
+  ],
+  "transitions": [
+    {
+      "template": "manager",
+      "from": "idle",
+      "to": "idle",
+      "label": "HandshakeComplete",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "send",
+          "dst": "connection",
+          "label": "Disconnect"
+        },
+        {
+          "op": "selfSchedule",
+          "label": "Disconnect"
+        },
+        {
+          "op": "reply"
+        }
+      ],
+      "acceptsCall": true
+    },
+    {
+      "template": "manager",
+      "from": "idle",
+      "to": "idle",
+      "label": "AddPeer",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "send",
+          "dst": "connector",
+          "label": "Connect"
+        }
+      ]
+    },
+    {
+      "template": "manager",
+      "from": "idle",
+      "to": "idle",
+      "label": "Disconnect",
+      "program": [
+        {
+          "op": "send",
+          "dst": "connection",
+          "label": "Disconnect"
+        }
+      ]
+    },
+    {
+      "template": "manager",
+      "from": "idle",
+      "to": "idle",
+      "label": "SetLocalUse",
+      "program": [
+        {
+          "op": "send",
+          "dst": "connection",
+          "label": "SetLocalUse"
+        }
+      ]
+    },
+    {
+      "template": "manager",
+      "from": "idle",
+      "to": "idle",
+      "label": "RemovePeer",
+      "program": [
+        {
+          "op": "send",
+          "dst": "connection",
+          "label": "Disconnect"
+        }
+      ]
+    },
+    {
+      "template": "manager",
+      "from": "idle",
+      "to": "idle",
+      "label": "RememberStatic",
+      "program": [
+        {
+          "op": "internal"
+        }
+      ]
+    },
+    {
+      "template": "manager",
+      "from": "idle",
+      "to": "idle",
+      "label": "ForgetStatic",
+      "program": [
+        {
+          "op": "internal"
+        }
+      ]
+    },
+    {
+      "template": "manager",
+      "from": "idle",
+      "to": "idle",
+      "label": "ConnectionResult",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "send",
+          "dst": "connection",
+          "label": "Initialize"
+        }
+      ]
+    },
+    {
+      "template": "manager",
+      "from": "idle",
+      "to": "idle",
+      "label": "Accepted",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "send",
+          "dst": "connection",
+          "label": "Initialize"
+        }
+      ]
+    },
+    {
+      "template": "manager",
+      "from": "idle",
+      "to": "idle",
+      "label": "FetchBlocks",
+      "program": [
+        {
+          "op": "send",
+          "dst": "connection",
+          "label": "FetchBlocks"
+        }
+      ]
+    },
+    {
+      "template": "manager",
+      "from": "idle",
+      "to": "idle",
+      "label": "NewTip",
+      "program": [
+        {
+          "op": "send",
+          "dst": "connection",
+          "label": "NewTip"
+        }
+      ]
+    },
+    {
+      "template": "manager",
+      "from": "idle",
+      "to": "idle",
+      "label": "Listen",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "send",
+          "dst": "accept",
+          "label": "PullAccept"
+        }
+      ]
+    },
+    {
+      "template": "manager",
+      "from": "idle",
+      "to": "idle",
+      "label": "ConnectionDied",
+      "program": [
+        {
+          "op": "internal"
+        }
+      ]
+    },
+    {
+      "template": "peer_selection",
+      "from": "idle",
+      "to": "idle",
+      "label": "Initialize",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "send",
+          "dst": "ledger_check",
+          "label": "Tick"
+        },
+        {
+          "op": "send",
+          "dst": "manager",
+          "label": "AddPeer"
+        },
+        {
+          "op": "selfSchedule",
+          "label": "Tick"
+        }
+      ]
+    },
+    {
+      "template": "peer_selection",
+      "from": "idle",
+      "to": "idle",
+      "label": "Tick",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "send",
+          "dst": "manager",
+          "label": "AddPeer"
+        },
+        {
+          "op": "send",
+          "dst": "manager",
+          "label": "Disconnect"
+        },
+        {
+          "op": "send",
+          "dst": "manager",
+          "label": "SetLocalUse"
+        },
+        {
+          "op": "selfSchedule",
+          "label": "Tick"
+        }
+      ]
+    },
+    {
+      "template": "peer_selection",
+      "from": "idle",
+      "to": "idle",
+      "label": "Adversarial",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "send",
+          "dst": "manager",
+          "label": "RemovePeer"
+        },
+        {
+          "op": "send",
+          "dst": "manager",
+          "label": "Disconnect"
+        }
+      ]
+    },
+    {
+      "template": "peer_selection",
+      "from": "idle",
+      "to": "idle",
+      "label": "Resolved",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "send",
+          "dst": "manager",
+          "label": "AddPeer"
+        },
+        {
+          "op": "send",
+          "dst": "manager",
+          "label": "RememberStatic"
+        }
+      ]
+    },
+    {
+      "template": "peer_selection",
+      "from": "idle",
+      "to": "idle",
+      "label": "AddPeer",
+      "program": [
+        {
+          "op": "send",
+          "dst": "manager",
+          "label": "AddPeer"
+        }
+      ]
+    },
+    {
+      "template": "ledger_check",
+      "from": "idle",
+      "to": "idle",
+      "label": "Tick",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "selfSchedule",
+          "label": "Tick"
+        }
+      ]
+    },
+    {
+      "template": "track_peers",
+      "from": "idle",
+      "to": "idle",
+      "label": "FromUpstream",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "send",
+          "dst": "select_chain",
+          "label": "TipFromUpstream"
+        },
+        {
+          "op": "send",
+          "dst": "peer_selection",
+          "label": "Adversarial"
+        },
+        {
+          "op": "send",
+          "dst": "chainsync_i",
+          "label": "RequestNext"
+        },
+        {
+          "op": "selfSchedule",
+          "label": "RecheckLedger"
+        }
+      ]
+    },
+    {
+      "template": "track_peers",
+      "from": "idle",
+      "to": "idle",
+      "label": "Terminated",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "send",
+          "dst": "chainsync_i",
+          "label": "Done"
+        }
+      ]
+    },
+    {
+      "template": "track_peers",
+      "from": "idle",
+      "to": "idle",
+      "label": "RecheckLedger",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "send",
+          "dst": "select_chain",
+          "label": "TipFromUpstream"
+        },
+        {
+          "op": "selfSchedule",
+          "label": "RecheckLedger"
+        }
+      ]
+    },
+    {
+      "template": "select_chain",
+      "from": "idle",
+      "to": "holding",
+      "label": "TipFromUpstream",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "send",
+          "dst": "fetch_blocks",
+          "label": "NewTip"
+        }
+      ]
+    },
+    {
+      "template": "select_chain",
+      "from": "holding",
+      "to": "holding",
+      "label": "TipFromUpstream",
+      "program": [
+        {
+          "op": "internal"
+        }
+      ]
+    },
+    {
+      "template": "select_chain",
+      "from": "idle",
+      "to": "holding",
+      "label": "BlockValidationResult",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "send",
+          "dst": "fetch_blocks",
+          "label": "NewTip"
+        }
+      ]
+    },
+    {
+      "template": "select_chain",
+      "from": "holding",
+      "to": "holding",
+      "label": "BlockValidationResult",
+      "program": [
+        {
+          "op": "internal"
+        }
+      ]
+    },
+    {
+      "template": "select_chain",
+      "from": "holding",
+      "to": "holding",
+      "label": "FetchNextFrom",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "send",
+          "dst": "fetch_blocks",
+          "label": "NewTip"
+        }
+      ]
+    },
+    {
+      "template": "select_chain",
+      "from": "idle",
+      "to": "idle",
+      "label": "FetchNextFrom",
+      "program": [
+        {
+          "op": "internal"
+        }
+      ]
+    },
+    {
+      "template": "select_chain",
+      "from": "holding",
+      "to": "holding",
+      "label": "Initialize",
+      "program": [
+        {
+          "op": "internal"
+        }
+      ]
+    },
+    {
+      "template": "select_chain",
+      "from": "idle",
+      "to": "idle",
+      "label": "Initialize",
+      "program": []
+    },
+    {
+      "template": "fetch_blocks",
+      "from": "idle",
+      "to": "fetching",
+      "label": "NewTip",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "send",
+          "dst": "manager",
+          "label": "FetchBlocks"
+        },
+        {
+          "op": "selfSchedule",
+          "label": "Timeout"
+        },
+        {
+          "op": "selfSchedule",
+          "label": "Widen"
+        }
+      ]
+    },
+    {
+      "template": "fetch_blocks",
+      "from": "fetching",
+      "to": "fetching",
+      "label": "NewTip",
+      "program": [
+        {
+          "op": "internal"
+        }
+      ]
+    },
+    {
+      "template": "fetch_blocks",
+      "from": "fetching",
+      "to": "fetching",
+      "label": "Block",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "send",
+          "dst": "validate_block",
+          "label": "DownloadedBlock"
+        },
+        {
+          "op": "send",
+          "dst": "peer_selection",
+          "label": "Adversarial"
+        }
+      ]
+    },
+    {
+      "template": "fetch_blocks",
+      "from": "idle",
+      "to": "idle",
+      "label": "Block",
+      "program": []
+    },
+    {
+      "template": "fetch_blocks",
+      "from": "fetching",
+      "to": "idle",
+      "label": "Timeout",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "send",
+          "dst": "select_chain",
+          "label": "FetchNextFrom"
+        }
+      ]
+    },
+    {
+      "template": "fetch_blocks",
+      "from": "idle",
+      "to": "idle",
+      "label": "Timeout",
+      "program": []
+    },
+    {
+      "template": "fetch_blocks",
+      "from": "fetching",
+      "to": "fetching",
+      "label": "Widen",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "selfSchedule",
+          "label": "Widen"
+        }
+      ]
+    },
+    {
+      "template": "fetch_blocks",
+      "from": "idle",
+      "to": "idle",
+      "label": "Widen",
+      "program": []
+    },
+    {
+      "template": "fetch_blocks",
+      "from": "fetching",
+      "to": "fetching",
+      "label": "NoBlocks",
+      "program": [
+        {
+          "op": "internal"
+        }
+      ]
+    },
+    {
+      "template": "fetch_blocks",
+      "from": "idle",
+      "to": "idle",
+      "label": "NoBlocks",
+      "program": []
+    },
+    {
+      "template": "fetch_blocks",
+      "from": "fetching",
+      "to": "fetching",
+      "label": "NoPeersAvailable",
+      "program": [
+        {
+          "op": "internal"
+        }
+      ]
+    },
+    {
+      "template": "fetch_blocks",
+      "from": "idle",
+      "to": "idle",
+      "label": "NoPeersAvailable",
+      "program": []
+    },
+    {
+      "template": "fetch_blocks",
+      "from": "fetching",
+      "to": "fetching",
+      "label": "PeersAsked",
+      "program": [
+        {
+          "op": "internal"
+        }
+      ]
+    },
+    {
+      "template": "fetch_blocks",
+      "from": "idle",
+      "to": "idle",
+      "label": "PeersAsked",
+      "program": []
+    },
+    {
+      "template": "fetch_blocks",
+      "from": "idle",
+      "to": "fetching",
+      "label": "RecoverStoredBlocks",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "send",
+          "dst": "validate_block",
+          "label": "DownloadedBlock"
+        }
+      ]
+    },
+    {
+      "template": "fetch_blocks",
+      "from": "fetching",
+      "to": "fetching",
+      "label": "RecoverStoredBlocks",
+      "program": []
+    },
+    {
+      "template": "cleanup_replies",
+      "from": "idle",
+      "to": "idle",
+      "label": "Block",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "send",
+          "dst": "block_source",
+          "label": "BlockReceived"
+        },
+        {
+          "op": "send",
+          "dst": "fetch_blocks",
+          "label": "Block"
+        },
+        {
+          "op": "send",
+          "dst": "peer_selection",
+          "label": "Adversarial"
+        }
+      ]
+    },
+    {
+      "template": "cleanup_replies",
+      "from": "idle",
+      "to": "idle",
+      "label": "NoBlocks",
+      "program": [
+        {
+          "op": "send",
+          "dst": "fetch_blocks",
+          "label": "NoBlocks"
+        }
+      ]
+    },
+    {
+      "template": "cleanup_replies",
+      "from": "idle",
+      "to": "idle",
+      "label": "NoPeersAvailable",
+      "program": [
+        {
+          "op": "send",
+          "dst": "fetch_blocks",
+          "label": "NoPeersAvailable"
+        }
+      ]
+    },
+    {
+      "template": "cleanup_replies",
+      "from": "idle",
+      "to": "idle",
+      "label": "PeersAsked",
+      "program": [
+        {
+          "op": "send",
+          "dst": "fetch_blocks",
+          "label": "PeersAsked"
+        }
+      ]
+    },
+    {
+      "template": "cleanup_replies",
+      "from": "idle",
+      "to": "idle",
+      "label": "Done",
+      "program": [
+        {
+          "op": "internal"
+        }
+      ]
+    },
+    {
+      "template": "validate_block",
+      "from": "idle",
+      "to": "idle",
+      "label": "DownloadedBlock",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "send",
+          "dst": "select_chain",
+          "label": "BlockValidationResult"
+        },
+        {
+          "op": "send",
+          "dst": "block_source",
+          "label": "Validation"
+        },
+        {
+          "op": "send",
+          "dst": "adopt_chain",
+          "label": "Adopted"
+        }
+      ]
+    },
+    {
+      "template": "adopt_chain",
+      "from": "idle",
+      "to": "idle",
+      "label": "Adopted",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "send",
+          "dst": "mempool",
+          "label": "NewTip"
+        },
+        {
+          "op": "send",
+          "dst": "manager",
+          "label": "NewTip"
+        },
+        {
+          "op": "send",
+          "dst": "block_source",
+          "label": "AdoptedTip"
+        },
+        {
+          "op": "send",
+          "dst": "forge_block",
+          "label": "AdoptedTip"
+        }
+      ]
+    },
+    {
+      "template": "mempool",
+      "from": "idle",
+      "to": "idle",
+      "label": "InsertBatch",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "send",
+          "dst": "txsub_i",
+          "label": "WaitReached"
+        },
+        {
+          "op": "send",
+          "dst": "txsub_r",
+          "label": "CapacityAvailable"
+        },
+        {
+          "op": "reply"
+        }
+      ],
+      "acceptsCall": true
+    },
+    {
+      "template": "mempool",
+      "from": "idle",
+      "to": "idle",
+      "label": "WaitForAtLeast",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "send",
+          "dst": "txsub_i",
+          "label": "WaitReached"
+        }
+      ]
+    },
+    {
+      "template": "mempool",
+      "from": "idle",
+      "to": "idle",
+      "label": "SubscribeCapacity",
+      "program": [
+        {
+          "op": "internal"
+        }
+      ]
+    },
+    {
+      "template": "mempool",
+      "from": "idle",
+      "to": "idle",
+      "label": "NewTip",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "send",
+          "dst": "txsub_r",
+          "label": "CapacityAvailable"
+        }
+      ]
+    },
+    {
+      "template": "mempool",
+      "from": "idle",
+      "to": "idle",
+      "label": "Insert",
+      "program": [
+        {
+          "op": "internal"
+        }
+      ]
+    },
+    {
+      "template": "block_source",
+      "from": "idle",
+      "to": "idle",
+      "label": "BlockReceived",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "send",
+          "dst": "peer_selection",
+          "label": "Adversarial"
+        }
+      ]
+    },
+    {
+      "template": "block_source",
+      "from": "idle",
+      "to": "idle",
+      "label": "Validation",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "send",
+          "dst": "peer_selection",
+          "label": "Adversarial"
+        }
+      ]
+    },
+    {
+      "template": "block_source",
+      "from": "idle",
+      "to": "idle",
+      "label": "AdoptedTip",
+      "program": [
+        {
+          "op": "internal"
+        }
+      ]
+    },
+    {
+      "template": "forge_block",
+      "from": "idle",
+      "to": "idle",
+      "label": "AdoptedTip",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "selfSchedule",
+          "label": "DueLead"
+        }
+      ]
+    },
+    {
+      "template": "forge_block",
+      "from": "idle",
+      "to": "idle",
+      "label": "DueLead",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "send",
+          "dst": "select_chain",
+          "label": "TipFromUpstream"
+        }
+      ]
+    },
+    {
+      "template": "connector",
+      "from": "idle",
+      "to": "idle",
+      "label": "Connect",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "send",
+          "dst": "connect_worker",
+          "label": "Job"
+        }
+      ]
+    },
+    {
+      "template": "connector",
+      "from": "idle",
+      "to": "idle",
+      "label": "WorkerDone",
+      "program": [
+        {
+          "op": "send",
+          "dst": "manager",
+          "label": "ConnectionResult"
+        }
+      ]
+    },
+    {
+      "template": "connect_worker",
+      "from": "idle",
+      "to": "idle",
+      "label": "Job",
+      "program": [
+        {
+          "op": "peer"
+        },
+        {
+          "op": "send",
+          "dst": "connector",
+          "label": "WorkerDone"
+        }
+      ]
+    },
+    {
+      "template": "accept",
+      "from": "idle",
+      "to": "idle",
+      "label": "PullAccept",
+      "program": [
+        {
+          "op": "peer"
+        },
+        {
+          "op": "send",
+          "dst": "manager",
+          "label": "Accepted"
+        },
+        {
+          "op": "selfSchedule",
+          "label": "PullAccept"
+        }
+      ]
+    },
+    {
+      "template": "connection",
+      "from": "initial",
+      "to": "handshake",
+      "label": "Initialize",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "send",
+          "dst": "mux",
+          "label": "Register"
+        }
+      ]
+    },
+    {
+      "template": "connection",
+      "from": "handshake",
+      "to": "handshake",
+      "label": "Initialize",
+      "program": []
+    },
+    {
+      "template": "connection",
+      "from": "established",
+      "to": "established",
+      "label": "Initialize",
+      "program": []
+    },
+    {
+      "template": "connection",
+      "from": "initial",
+      "to": "initial",
+      "label": "Disconnect",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "connection",
+      "from": "handshake",
+      "to": "handshake",
+      "label": "Disconnect",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "connection",
+      "from": "established",
+      "to": "established",
+      "label": "Disconnect",
+      "program": [
+        {
+          "op": "send",
+          "dst": "track_peers",
+          "label": "Terminated"
+        }
+      ]
+    },
+    {
+      "template": "connection",
+      "from": "initial",
+      "to": "initial",
+      "label": "FetchBlocks",
+      "program": [
+        {
+          "op": "selfSchedule",
+          "label": "FetchBlocks"
+        }
+      ]
+    },
+    {
+      "template": "connection",
+      "from": "handshake",
+      "to": "handshake",
+      "label": "FetchBlocks",
+      "program": [
+        {
+          "op": "selfSchedule",
+          "label": "FetchBlocks"
+        }
+      ]
+    },
+    {
+      "template": "connection",
+      "from": "established",
+      "to": "established",
+      "label": "FetchBlocks",
+      "program": [
+        {
+          "op": "send",
+          "dst": "blockfetch_i",
+          "label": "Fetch"
+        }
+      ]
+    },
+    {
+      "template": "connection",
+      "from": "initial",
+      "to": "initial",
+      "label": "NewTip",
+      "program": [
+        {
+          "op": "selfSchedule",
+          "label": "NewTip"
+        }
+      ]
+    },
+    {
+      "template": "connection",
+      "from": "handshake",
+      "to": "handshake",
+      "label": "NewTip",
+      "program": [
+        {
+          "op": "selfSchedule",
+          "label": "NewTip"
+        }
+      ]
+    },
+    {
+      "template": "connection",
+      "from": "established",
+      "to": "established",
+      "label": "NewTip",
+      "program": [
+        {
+          "op": "send",
+          "dst": "chainsync_r",
+          "label": "NewTip"
+        }
+      ]
+    },
+    {
+      "template": "connection",
+      "from": "initial",
+      "to": "initial",
+      "label": "SetLocalUse",
+      "program": [
+        {
+          "op": "selfSchedule",
+          "label": "SetLocalUse"
+        }
+      ]
+    },
+    {
+      "template": "connection",
+      "from": "handshake",
+      "to": "handshake",
+      "label": "SetLocalUse",
+      "program": [
+        {
+          "op": "selfSchedule",
+          "label": "SetLocalUse"
+        }
+      ]
+    },
+    {
+      "template": "connection",
+      "from": "established",
+      "to": "established",
+      "label": "SetLocalUse",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "send",
+          "dst": "chainsync_i",
+          "label": "Done"
+        },
+        {
+          "op": "send",
+          "dst": "blockfetch_i",
+          "label": "Close"
+        },
+        {
+          "op": "send",
+          "dst": "txsub_i",
+          "label": "Close"
+        },
+        {
+          "op": "send",
+          "dst": "keepalive_i",
+          "label": "Close"
+        },
+        {
+          "op": "send",
+          "dst": "peer_sharing_i",
+          "label": "Close"
+        },
+        {
+          "op": "selfSchedule",
+          "label": "StopTimeout"
+        }
+      ]
+    },
+    {
+      "template": "connection",
+      "from": "initial",
+      "to": "initial",
+      "label": "Handshake",
+      "program": []
+    },
+    {
+      "template": "connection",
+      "from": "handshake",
+      "to": "established",
+      "label": "Handshake",
+      "program": [
+        {
+          "op": "call",
+          "dst": "manager",
+          "label": "HandshakeComplete"
+        },
+        {
+          "op": "send",
+          "dst": "mux",
+          "label": "Register"
+        },
+        {
+          "op": "selfSchedule",
+          "label": "InboundIdle"
+        }
+      ]
+    },
+    {
+      "template": "connection",
+      "from": "established",
+      "to": "established",
+      "label": "Handshake",
+      "program": []
+    },
+    {
+      "template": "connection",
+      "from": "initial",
+      "to": "initial",
+      "label": "RemoteUse",
+      "program": []
+    },
+    {
+      "template": "connection",
+      "from": "handshake",
+      "to": "handshake",
+      "label": "RemoteUse",
+      "program": []
+    },
+    {
+      "template": "connection",
+      "from": "established",
+      "to": "established",
+      "label": "RemoteUse",
+      "program": [
+        {
+          "op": "internal"
+        }
+      ]
+    },
+    {
+      "template": "connection",
+      "from": "initial",
+      "to": "initial",
+      "label": "InboundIdle",
+      "program": []
+    },
+    {
+      "template": "connection",
+      "from": "initial",
+      "to": "initial",
+      "label": "StopTimeout",
+      "program": []
+    },
+    {
+      "template": "connection",
+      "from": "handshake",
+      "to": "handshake",
+      "label": "InboundIdle",
+      "program": []
+    },
+    {
+      "template": "connection",
+      "from": "handshake",
+      "to": "handshake",
+      "label": "StopTimeout",
+      "program": []
+    },
+    {
+      "template": "connection",
+      "from": "established",
+      "to": "established",
+      "label": "InboundIdle",
+      "program": [
+        {
+          "op": "internal"
+        }
+      ]
+    },
+    {
+      "template": "connection",
+      "from": "established",
+      "to": "established",
+      "label": "StopTimeout",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "mux",
+      "from": "live",
+      "to": "live",
+      "label": "FromNetwork",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "send",
+          "dst": "handshake_i",
+          "label": "FromNetwork"
+        },
+        {
+          "op": "send",
+          "dst": "handshake_r",
+          "label": "FromNetwork"
+        },
+        {
+          "op": "send",
+          "dst": "chainsync_i",
+          "label": "FromNetwork"
+        },
+        {
+          "op": "send",
+          "dst": "chainsync_r",
+          "label": "FromNetwork"
+        },
+        {
+          "op": "send",
+          "dst": "blockfetch_i",
+          "label": "FromNetwork"
+        },
+        {
+          "op": "send",
+          "dst": "blockfetch_r",
+          "label": "FromNetwork"
+        },
+        {
+          "op": "send",
+          "dst": "txsub_i",
+          "label": "FromNetwork"
+        },
+        {
+          "op": "send",
+          "dst": "txsub_r",
+          "label": "FromNetwork"
+        },
+        {
+          "op": "send",
+          "dst": "keepalive_i",
+          "label": "FromNetwork"
+        },
+        {
+          "op": "send",
+          "dst": "keepalive_r",
+          "label": "FromNetwork"
+        },
+        {
+          "op": "send",
+          "dst": "peer_sharing_i",
+          "label": "FromNetwork"
+        },
+        {
+          "op": "send",
+          "dst": "peer_sharing_r",
+          "label": "FromNetwork"
+        },
+        {
+          "op": "send",
+          "dst": "done_trap",
+          "label": "FromNetwork"
+        }
+      ]
+    },
+    {
+      "template": "mux",
+      "from": "live",
+      "to": "live",
+      "label": "Registered",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "send",
+          "dst": "handshake_i",
+          "label": "Registered"
+        },
+        {
+          "op": "send",
+          "dst": "handshake_r",
+          "label": "Registered"
+        },
+        {
+          "op": "send",
+          "dst": "chainsync_i",
+          "label": "Registered"
+        },
+        {
+          "op": "send",
+          "dst": "chainsync_r",
+          "label": "Registered"
+        },
+        {
+          "op": "send",
+          "dst": "blockfetch_i",
+          "label": "Registered"
+        },
+        {
+          "op": "send",
+          "dst": "blockfetch_r",
+          "label": "Registered"
+        },
+        {
+          "op": "send",
+          "dst": "txsub_i",
+          "label": "Registered"
+        },
+        {
+          "op": "send",
+          "dst": "txsub_r",
+          "label": "Registered"
+        },
+        {
+          "op": "send",
+          "dst": "keepalive_i",
+          "label": "Registered"
+        },
+        {
+          "op": "send",
+          "dst": "keepalive_r",
+          "label": "Registered"
+        },
+        {
+          "op": "send",
+          "dst": "peer_sharing_i",
+          "label": "Registered"
+        },
+        {
+          "op": "send",
+          "dst": "peer_sharing_r",
+          "label": "Registered"
+        },
+        {
+          "op": "send",
+          "dst": "done_trap",
+          "label": "Registered"
+        }
+      ]
+    },
+    {
+      "template": "mux",
+      "from": "live",
+      "to": "live",
+      "label": "WantNext",
+      "program": [
+        {
+          "op": "internal"
+        }
+      ]
+    },
+    {
+      "template": "mux",
+      "from": "live",
+      "to": "live",
+      "label": "Send",
+      "program": [
+        {
+          "op": "send",
+          "dst": "writer",
+          "label": "OutgoingSdu"
+        },
+        {
+          "op": "reply"
+        }
+      ],
+      "acceptsCall": true
+    },
+    {
+      "template": "mux",
+      "from": "live",
+      "to": "live",
+      "label": "Written",
+      "program": [
+        {
+          "op": "internal"
+        }
+      ]
+    },
+    {
+      "template": "reader",
+      "from": "live",
+      "to": "live",
+      "label": "Read",
+      "program": [
+        {
+          "op": "peer"
+        },
+        {
+          "op": "send",
+          "dst": "mux",
+          "label": "FromNetwork"
+        }
+      ]
+    },
+    {
+      "template": "writer",
+      "from": "live",
+      "to": "live",
+      "label": "OutgoingSdu",
+      "program": [
+        {
+          "op": "peer"
+        },
+        {
+          "op": "send",
+          "dst": "mux",
+          "label": "Written"
+        }
+      ]
+    },
+    {
+      "template": "done_trap",
+      "from": "live",
+      "to": "live",
+      "label": "Registered",
+      "program": []
+    },
+    {
+      "template": "done_trap",
+      "from": "live",
+      "to": "live",
+      "label": "FromNetwork",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "handshake_i",
+      "from": "propose",
+      "to": "confirm",
+      "label": "Registered",
+      "program": [
+        {
+          "op": "call",
+          "dst": "mux",
+          "label": "Send"
+        },
+        {
+          "op": "send",
+          "dst": "mux",
+          "label": "WantNext"
+        },
+        {
+          "op": "selfSchedule",
+          "label": "ReceiveTimeout"
+        }
+      ]
+    },
+    {
+      "template": "handshake_i",
+      "from": "confirm",
+      "to": "confirm",
+      "label": "Registered",
+      "program": []
+    },
+    {
+      "template": "handshake_i",
+      "from": "done",
+      "to": "done",
+      "label": "Registered",
+      "program": []
+    },
+    {
+      "template": "handshake_i",
+      "from": "propose",
+      "to": "propose",
+      "label": "FromNetwork",
+      "program": []
+    },
+    {
+      "template": "handshake_i",
+      "from": "confirm",
+      "to": "done",
+      "label": "FromNetwork",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "send",
+          "dst": "connection",
+          "label": "Handshake"
+        }
+      ]
+    },
+    {
+      "template": "handshake_i",
+      "from": "done",
+      "to": "done",
+      "label": "FromNetwork",
+      "program": []
+    },
+    {
+      "template": "handshake_i",
+      "from": "propose",
+      "to": "propose",
+      "label": "ReceiveTimeout",
+      "program": []
+    },
+    {
+      "template": "handshake_i",
+      "from": "confirm",
+      "to": "done",
+      "label": "ReceiveTimeout",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "handshake_i",
+      "from": "done",
+      "to": "done",
+      "label": "ReceiveTimeout",
+      "program": []
+    },
+    {
+      "template": "handshake_r",
+      "from": "init",
+      "to": "propose",
+      "label": "Registered",
+      "program": [
+        {
+          "op": "send",
+          "dst": "mux",
+          "label": "WantNext"
+        },
+        {
+          "op": "selfSchedule",
+          "label": "ReceiveTimeout"
+        }
+      ]
+    },
+    {
+      "template": "handshake_r",
+      "from": "propose",
+      "to": "propose",
+      "label": "Registered",
+      "program": []
+    },
+    {
+      "template": "handshake_r",
+      "from": "confirm",
+      "to": "confirm",
+      "label": "Registered",
+      "program": []
+    },
+    {
+      "template": "handshake_r",
+      "from": "done",
+      "to": "done",
+      "label": "Registered",
+      "program": []
+    },
+    {
+      "template": "handshake_r",
+      "from": "init",
+      "to": "init",
+      "label": "FromNetwork",
+      "program": []
+    },
+    {
+      "template": "handshake_r",
+      "from": "propose",
+      "to": "done",
+      "label": "FromNetwork",
+      "program": [
+        {
+          "op": "call",
+          "dst": "mux",
+          "label": "Send"
+        },
+        {
+          "op": "internal"
+        },
+        {
+          "op": "send",
+          "dst": "connection",
+          "label": "Handshake"
+        }
+      ]
+    },
+    {
+      "template": "handshake_r",
+      "from": "confirm",
+      "to": "confirm",
+      "label": "FromNetwork",
+      "program": []
+    },
+    {
+      "template": "handshake_r",
+      "from": "done",
+      "to": "done",
+      "label": "FromNetwork",
+      "program": []
+    },
+    {
+      "template": "handshake_r",
+      "from": "init",
+      "to": "init",
+      "label": "ReceiveTimeout",
+      "program": []
+    },
+    {
+      "template": "handshake_r",
+      "from": "propose",
+      "to": "done",
+      "label": "ReceiveTimeout",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "handshake_r",
+      "from": "confirm",
+      "to": "confirm",
+      "label": "ReceiveTimeout",
+      "program": []
+    },
+    {
+      "template": "handshake_r",
+      "from": "done",
+      "to": "done",
+      "label": "ReceiveTimeout",
+      "program": []
+    },
+    {
+      "template": "chainsync_i",
+      "from": "live",
+      "to": "live",
+      "label": "Registered",
+      "program": [
+        {
+          "op": "send",
+          "dst": "mux",
+          "label": "WantNext"
+        }
+      ]
+    },
+    {
+      "template": "chainsync_i",
+      "from": "done",
+      "to": "done",
+      "label": "Registered",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "chainsync_i",
+      "from": "live",
+      "to": "live",
+      "label": "FromNetwork",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "send",
+          "dst": "track_peers",
+          "label": "FromUpstream"
+        },
+        {
+          "op": "call",
+          "dst": "mux",
+          "label": "Send"
+        },
+        {
+          "op": "send",
+          "dst": "mux",
+          "label": "WantNext"
+        }
+      ]
+    },
+    {
+      "template": "chainsync_i",
+      "from": "done",
+      "to": "done",
+      "label": "FromNetwork",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "chainsync_i",
+      "from": "live",
+      "to": "live",
+      "label": "RequestNext",
+      "program": [
+        {
+          "op": "call",
+          "dst": "mux",
+          "label": "Send"
+        },
+        {
+          "op": "send",
+          "dst": "mux",
+          "label": "WantNext"
+        }
+      ]
+    },
+    {
+      "template": "chainsync_i",
+      "from": "done",
+      "to": "done",
+      "label": "RequestNext",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "chainsync_i",
+      "from": "live",
+      "to": "done",
+      "label": "Done",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "chainsync_i",
+      "from": "done",
+      "to": "done",
+      "label": "Done",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "chainsync_r",
+      "from": "live",
+      "to": "live",
+      "label": "Registered",
+      "program": [
+        {
+          "op": "send",
+          "dst": "mux",
+          "label": "WantNext"
+        }
+      ]
+    },
+    {
+      "template": "chainsync_r",
+      "from": "done",
+      "to": "done",
+      "label": "Registered",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "chainsync_r",
+      "from": "live",
+      "to": "live",
+      "label": "FromNetwork",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "send",
+          "dst": "connection",
+          "label": "RemoteUse"
+        },
+        {
+          "op": "call",
+          "dst": "mux",
+          "label": "Send"
+        },
+        {
+          "op": "send",
+          "dst": "mux",
+          "label": "WantNext"
+        }
+      ]
+    },
+    {
+      "template": "chainsync_r",
+      "from": "done",
+      "to": "done",
+      "label": "FromNetwork",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "chainsync_r",
+      "from": "live",
+      "to": "live",
+      "label": "NewTip",
+      "program": [
+        {
+          "op": "call",
+          "dst": "mux",
+          "label": "Send"
+        },
+        {
+          "op": "send",
+          "dst": "mux",
+          "label": "WantNext"
+        }
+      ]
+    },
+    {
+      "template": "chainsync_r",
+      "from": "done",
+      "to": "done",
+      "label": "NewTip",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "blockfetch_i",
+      "from": "live",
+      "to": "live",
+      "label": "Registered",
+      "program": [
+        {
+          "op": "send",
+          "dst": "mux",
+          "label": "WantNext"
+        }
+      ]
+    },
+    {
+      "template": "blockfetch_i",
+      "from": "done",
+      "to": "done",
+      "label": "Registered",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "blockfetch_i",
+      "from": "live",
+      "to": "live",
+      "label": "Fetch",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "call",
+          "dst": "mux",
+          "label": "Send"
+        },
+        {
+          "op": "send",
+          "dst": "mux",
+          "label": "WantNext"
+        },
+        {
+          "op": "selfSchedule",
+          "label": "Timeout"
+        },
+        {
+          "op": "send",
+          "dst": "cleanup_replies",
+          "label": "PeersAsked"
+        }
+      ]
+    },
+    {
+      "template": "blockfetch_i",
+      "from": "done",
+      "to": "done",
+      "label": "Fetch",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "blockfetch_i",
+      "from": "live",
+      "to": "live",
+      "label": "FromNetwork",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "send",
+          "dst": "cleanup_replies",
+          "label": "Block"
+        },
+        {
+          "op": "call",
+          "dst": "mux",
+          "label": "Send"
+        }
+      ]
+    },
+    {
+      "template": "blockfetch_i",
+      "from": "done",
+      "to": "done",
+      "label": "FromNetwork",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "blockfetch_i",
+      "from": "live",
+      "to": "done",
+      "label": "Close",
+      "program": [
+        {
+          "op": "send",
+          "dst": "cleanup_replies",
+          "label": "Done"
+        }
+      ]
+    },
+    {
+      "template": "blockfetch_i",
+      "from": "done",
+      "to": "done",
+      "label": "Close",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "blockfetch_i",
+      "from": "live",
+      "to": "live",
+      "label": "Timeout",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "send",
+          "dst": "cleanup_replies",
+          "label": "NoBlocks"
+        },
+        {
+          "op": "send",
+          "dst": "cleanup_replies",
+          "label": "NoPeersAvailable"
+        }
+      ]
+    },
+    {
+      "template": "blockfetch_i",
+      "from": "done",
+      "to": "done",
+      "label": "Timeout",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "blockfetch_r",
+      "from": "live",
+      "to": "live",
+      "label": "Registered",
+      "program": [
+        {
+          "op": "send",
+          "dst": "mux",
+          "label": "WantNext"
+        }
+      ]
+    },
+    {
+      "template": "blockfetch_r",
+      "from": "done",
+      "to": "done",
+      "label": "Registered",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "blockfetch_r",
+      "from": "live",
+      "to": "live",
+      "label": "FromNetwork",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "send",
+          "dst": "connection",
+          "label": "RemoteUse"
+        },
+        {
+          "op": "call",
+          "dst": "mux",
+          "label": "Send"
+        },
+        {
+          "op": "send",
+          "dst": "mux",
+          "label": "WantNext"
+        }
+      ]
+    },
+    {
+      "template": "blockfetch_r",
+      "from": "done",
+      "to": "done",
+      "label": "FromNetwork",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "txsub_i",
+      "from": "live",
+      "to": "live",
+      "label": "Registered",
+      "program": [
+        {
+          "op": "send",
+          "dst": "mux",
+          "label": "WantNext"
+        }
+      ]
+    },
+    {
+      "template": "txsub_i",
+      "from": "done",
+      "to": "done",
+      "label": "Registered",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "txsub_i",
+      "from": "live",
+      "to": "live",
+      "label": "FromNetwork",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "send",
+          "dst": "mempool",
+          "label": "WaitForAtLeast"
+        },
+        {
+          "op": "call",
+          "dst": "mux",
+          "label": "Send"
+        },
+        {
+          "op": "send",
+          "dst": "mux",
+          "label": "WantNext"
+        }
+      ]
+    },
+    {
+      "template": "txsub_i",
+      "from": "done",
+      "to": "done",
+      "label": "FromNetwork",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "txsub_i",
+      "from": "live",
+      "to": "live",
+      "label": "WaitReached",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "call",
+          "dst": "mux",
+          "label": "Send"
+        }
+      ]
+    },
+    {
+      "template": "txsub_i",
+      "from": "done",
+      "to": "done",
+      "label": "WaitReached",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "txsub_i",
+      "from": "live",
+      "to": "done",
+      "label": "Close",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "txsub_i",
+      "from": "done",
+      "to": "done",
+      "label": "Close",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "txsub_r",
+      "from": "live",
+      "to": "live",
+      "label": "Registered",
+      "program": [
+        {
+          "op": "send",
+          "dst": "mux",
+          "label": "WantNext"
+        },
+        {
+          "op": "send",
+          "dst": "mempool",
+          "label": "SubscribeCapacity"
+        }
+      ]
+    },
+    {
+      "template": "txsub_r",
+      "from": "done",
+      "to": "done",
+      "label": "Registered",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "txsub_r",
+      "from": "live",
+      "to": "live",
+      "label": "FromNetwork",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "call",
+          "dst": "mempool",
+          "label": "InsertBatch"
+        },
+        {
+          "op": "call",
+          "dst": "mux",
+          "label": "Send"
+        },
+        {
+          "op": "send",
+          "dst": "mux",
+          "label": "WantNext"
+        },
+        {
+          "op": "selfSchedule",
+          "label": "InflightTimeout"
+        }
+      ]
+    },
+    {
+      "template": "txsub_r",
+      "from": "done",
+      "to": "done",
+      "label": "FromNetwork",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "txsub_r",
+      "from": "live",
+      "to": "live",
+      "label": "CapacityAvailable",
+      "program": [
+        {
+          "op": "internal"
+        }
+      ]
+    },
+    {
+      "template": "txsub_r",
+      "from": "done",
+      "to": "done",
+      "label": "CapacityAvailable",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "txsub_r",
+      "from": "live",
+      "to": "live",
+      "label": "InflightTimeout",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "txsub_r",
+      "from": "done",
+      "to": "done",
+      "label": "InflightTimeout",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "keepalive_i",
+      "from": "live",
+      "to": "live",
+      "label": "Registered",
+      "program": [
+        {
+          "op": "send",
+          "dst": "mux",
+          "label": "WantNext"
+        }
+      ]
+    },
+    {
+      "template": "keepalive_i",
+      "from": "done",
+      "to": "done",
+      "label": "Registered",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "keepalive_i",
+      "from": "live",
+      "to": "live",
+      "label": "FromNetwork",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "call",
+          "dst": "mux",
+          "label": "Send"
+        },
+        {
+          "op": "send",
+          "dst": "mux",
+          "label": "WantNext"
+        }
+      ]
+    },
+    {
+      "template": "keepalive_i",
+      "from": "done",
+      "to": "done",
+      "label": "FromNetwork",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "keepalive_i",
+      "from": "live",
+      "to": "live",
+      "label": "SendKeepAlive",
+      "program": [
+        {
+          "op": "call",
+          "dst": "mux",
+          "label": "Send"
+        },
+        {
+          "op": "selfSchedule",
+          "label": "SendKeepAlive"
+        }
+      ]
+    },
+    {
+      "template": "keepalive_i",
+      "from": "done",
+      "to": "done",
+      "label": "SendKeepAlive",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "keepalive_i",
+      "from": "live",
+      "to": "done",
+      "label": "Close",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "keepalive_i",
+      "from": "done",
+      "to": "done",
+      "label": "Close",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "keepalive_r",
+      "from": "live",
+      "to": "live",
+      "label": "Registered",
+      "program": [
+        {
+          "op": "send",
+          "dst": "mux",
+          "label": "WantNext"
+        }
+      ]
+    },
+    {
+      "template": "keepalive_r",
+      "from": "done",
+      "to": "done",
+      "label": "Registered",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "keepalive_r",
+      "from": "live",
+      "to": "live",
+      "label": "FromNetwork",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "send",
+          "dst": "connection",
+          "label": "RemoteUse"
+        },
+        {
+          "op": "call",
+          "dst": "mux",
+          "label": "Send"
+        },
+        {
+          "op": "send",
+          "dst": "mux",
+          "label": "WantNext"
+        }
+      ]
+    },
+    {
+      "template": "keepalive_r",
+      "from": "done",
+      "to": "done",
+      "label": "FromNetwork",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "peer_sharing_i",
+      "from": "live",
+      "to": "live",
+      "label": "Registered",
+      "program": [
+        {
+          "op": "send",
+          "dst": "mux",
+          "label": "WantNext"
+        }
+      ]
+    },
+    {
+      "template": "peer_sharing_i",
+      "from": "done",
+      "to": "done",
+      "label": "Registered",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "peer_sharing_i",
+      "from": "live",
+      "to": "live",
+      "label": "FromNetwork",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "call",
+          "dst": "mux",
+          "label": "Send"
+        },
+        {
+          "op": "send",
+          "dst": "mux",
+          "label": "WantNext"
+        }
+      ]
+    },
+    {
+      "template": "peer_sharing_i",
+      "from": "done",
+      "to": "done",
+      "label": "FromNetwork",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "peer_sharing_i",
+      "from": "live",
+      "to": "live",
+      "label": "Tick",
+      "program": [
+        {
+          "op": "call",
+          "dst": "mux",
+          "label": "Send"
+        },
+        {
+          "op": "selfSchedule",
+          "label": "Tick"
+        }
+      ]
+    },
+    {
+      "template": "peer_sharing_i",
+      "from": "done",
+      "to": "done",
+      "label": "Tick",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "peer_sharing_i",
+      "from": "live",
+      "to": "done",
+      "label": "Close",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "peer_sharing_i",
+      "from": "done",
+      "to": "done",
+      "label": "Close",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "peer_sharing_r",
+      "from": "live",
+      "to": "live",
+      "label": "Registered",
+      "program": [
+        {
+          "op": "send",
+          "dst": "mux",
+          "label": "WantNext"
+        }
+      ]
+    },
+    {
+      "template": "peer_sharing_r",
+      "from": "done",
+      "to": "done",
+      "label": "Registered",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "peer_sharing_r",
+      "from": "live",
+      "to": "live",
+      "label": "FromNetwork",
+      "program": [
+        {
+          "op": "internal"
+        },
+        {
+          "op": "send",
+          "dst": "connection",
+          "label": "RemoteUse"
+        },
+        {
+          "op": "call",
+          "dst": "mux",
+          "label": "Send"
+        },
+        {
+          "op": "send",
+          "dst": "mux",
+          "label": "WantNext"
+        }
+      ]
+    },
+    {
+      "template": "peer_sharing_r",
+      "from": "done",
+      "to": "done",
+      "label": "FromNetwork",
+      "program": [
+        {
+          "op": "terminate"
+        }
+      ]
+    },
+    {
+      "template": "mux",
+      "from": "live",
+      "to": "live",
+      "label": "Register",
+      "program": []
+    }
+  ]
+}
