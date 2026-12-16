@@ -20,7 +20,7 @@
 
 use std::time::Duration;
 
-use amaru_kernel::{NetworkPoint, Peer, RawBlock};
+use amaru_kernel::{NetworkPoint, Peer, PeerCandidate, RawBlock};
 use amaru_metrics::protocol::ServedBlockCountMetrics;
 use amaru_observability::{debug, error};
 use amaru_ouroboros::{ConnectionId, RemoteProtocol};
@@ -120,8 +120,9 @@ async fn instance(inst: Instance, mail: Mail, eff: Effects<Mail>) -> Instance {
             Ok(ServerIdleIn::Pull(pull)) => idle.receive(&pull, eff).send(&mux, WantNext).await.finish().into(),
             Ok(ServerIdleIn::RequestRange(range)) => {
                 let store = Store::new(eff.clone());
-                let remote_use =
-                    PeerTrack::new(&eff).note_remote_protocol(peer, conn_id, RemoteProtocol::BlockFetch, true).await;
+                let remote_use = PeerTrack::new(&eff)
+                    .note_remote_protocol(PeerCandidate::from(peer), conn_id, RemoteProtocol::BlockFetch, true)
+                    .await;
                 crate::connection::notify_remote_use(&eff, &notify, remote_use).await;
 
                 let (from, through) = (range.from, range.through);
@@ -162,8 +163,9 @@ async fn instance(inst: Instance, mail: Mail, eff: Effects<Mail>) -> Instance {
                 // Remainder dest is spec Done; live token restarts Idle on this mux registration.
                 let note = eff.clone();
                 let _: Done = idle.receive(&done, eff).send(&mux, WantNext).await.finish();
-                let remote_use =
-                    PeerTrack::new(&note).note_remote_protocol(peer, conn_id, RemoteProtocol::BlockFetch, false).await;
+                let remote_use = PeerTrack::new(&note)
+                    .note_remote_protocol(PeerCandidate::from(peer), conn_id, RemoteProtocol::BlockFetch, false)
+                    .await;
                 crate::connection::notify_remote_use(&note, &notify, remote_use).await;
                 initial_state::<Idle>().into()
             }

@@ -314,7 +314,11 @@ pub fn te_clear_peer_availability(at_stage: &str, peer: Peer) -> TraceEntry {
 pub fn te_record_uninteresting(at_stage: &str, peer: Peer, conn_id: ConnectionId, at: Instant) -> TraceEntry {
     TraceEntry::suspend(Effect::external(
         at_stage,
-        Box::new(amaru_protocols::peer_tracking_effects::RecordUninterestingEffect { peer, conn_id, at }),
+        Box::new(amaru_protocols::peer_tracking_effects::RecordUninterestingEffect {
+            peer: amaru_kernel::PeerCandidate::from(peer),
+            conn_id,
+            at,
+        }),
     ))
 }
 

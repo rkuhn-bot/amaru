@@ -26,7 +26,7 @@
 
 use std::{collections::BTreeSet, net::SocketAddr, time::Duration};
 
-use amaru_kernel::Peer;
+use amaru_kernel::PeerCandidate;
 use amaru_observability::info;
 use amaru_ouroboros::{
     CloseReason, ConnectionId, ConnectionRecord, MiniProtocolUse, PeerTrackingResource, RemoteProtocol,
@@ -79,7 +79,7 @@ impl<T> PeerTrack<'_, T> {
 
     pub fn record_connection_closed(
         &self,
-        peer: Peer,
+        peer: PeerCandidate,
         conn_id: ConnectionId,
         reason: CloseReason,
         at: Instant,
@@ -87,13 +87,13 @@ impl<T> PeerTrack<'_, T> {
         self.0.external(RecordConnectionClosedEffect { peer, conn_id, reason, at })
     }
 
-    pub fn record_connect_failed(&self, peer: Peer, at: Instant) -> BoxFuture<'static, ()> {
+    pub fn record_connect_failed(&self, peer: PeerCandidate, at: Instant) -> BoxFuture<'static, ()> {
         self.0.external(RecordConnectFailedEffect { peer, at })
     }
 
     pub fn record_local_use_applied(
         &self,
-        peer: Peer,
+        peer: PeerCandidate,
         conn_id: ConnectionId,
         local_use: MiniProtocolUse,
         at: Instant,
@@ -103,7 +103,7 @@ impl<T> PeerTrack<'_, T> {
 
     fn record_remote_use(
         &self,
-        peer: Peer,
+        peer: PeerCandidate,
         conn_id: ConnectionId,
         protocol: RemoteProtocol,
         active: bool,
@@ -119,48 +119,64 @@ impl<T> PeerTrack<'_, T> {
     /// bearer is unknown, or the temperature stayed the same.
     pub async fn note_remote_protocol(
         &self,
-        peer: Peer,
+        peer: PeerCandidate,
         conn_id: ConnectionId,
         protocol: RemoteProtocol,
         active: bool,
     ) -> Option<MiniProtocolUse> {
+        let logged = peer.as_peer().unwrap_or_else(|| unreachable!("tracked peer is a socket"));
         let at = self.0.clock().await;
         let remote_use = self.record_remote_use(peer, conn_id, protocol, active, at).await?;
         info!(
             protocols::peer_selection::peer::REMOTE_USE,
-            peer,
+            peer = logged,
             conn_id = conn_id.as_u64(),
             remote_use = remote_use.as_str(),
         );
         Some(remote_use)
     }
 
-    pub fn record_keepalive_rtt(&self, peer: Peer, rtt: Duration, at: Instant) -> BoxFuture<'static, ()> {
+    pub fn record_keepalive_rtt(&self, peer: PeerCandidate, rtt: Duration, at: Instant) -> BoxFuture<'static, ()> {
         self.0.external(RecordKeepaliveRttEffect { peer, rtt, at })
     }
 
     pub fn record_shared_peers(
         &self,
-        from: Peer,
+        from: PeerCandidate,
         addrs: Vec<SocketAddr>,
         at: Instant,
     ) -> BoxFuture<'static, amaru_ouroboros::SharedPeersRecorded> {
         self.0.external(RecordSharedPeersEffect { from, addrs, at })
     }
 
-    pub fn record_share_request_served(&self, requester: Peer, amount: u8, at: Instant) -> BoxFuture<'static, ()> {
+    pub fn record_share_request_served(
+        &self,
+        requester: PeerCandidate,
+        amount: u8,
+        at: Instant,
+    ) -> BoxFuture<'static, ()> {
         self.0.external(RecordShareRequestServedEffect { requester, amount, at })
     }
 
-    pub fn record_uninteresting(&self, peer: Peer, conn_id: ConnectionId, at: Instant) -> BoxFuture<'static, ()> {
+    pub fn record_uninteresting(
+        &self,
+        peer: PeerCandidate,
+        conn_id: ConnectionId,
+        at: Instant,
+    ) -> BoxFuture<'static, ()> {
         self.0.external(RecordUninterestingEffect { peer, conn_id, at })
     }
 
-    pub fn record_idle_close(&self, peer: Peer, at: Instant) -> BoxFuture<'static, ()> {
+    pub fn record_idle_close(&self, peer: PeerCandidate, at: Instant) -> BoxFuture<'static, ()> {
         self.0.external(RecordIdleCloseEffect { peer, at })
     }
 
-    pub fn query_share_peers(&self, requester: Peer, amount: u8, now: Instant) -> BoxFuture<'static, Vec<SocketAddr>> {
+    pub fn query_share_peers(
+        &self,
+        requester: PeerCandidate,
+        amount: u8,
+        now: Instant,
+    ) -> BoxFuture<'static, Vec<SocketAddr>> {
         self.0.external(QuerySharePeersEffect { requester, amount, now })
     }
 
@@ -220,7 +236,7 @@ impl ExternalEffectAPI for RecordConnectionEstablishedEffect {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RecordConnectionClosedEffect {
-    pub peer: Peer,
+    pub peer: PeerCandidate,
     pub conn_id: ConnectionId,
     pub reason: CloseReason,
     pub at: Instant,
@@ -239,7 +255,7 @@ impl ExternalEffectAPI for RecordConnectionClosedEffect {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RecordConnectFailedEffect {
-    pub peer: Peer,
+    pub peer: PeerCandidate,
     pub at: Instant,
 }
 
@@ -256,7 +272,7 @@ impl ExternalEffectAPI for RecordConnectFailedEffect {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RecordLocalUseAppliedEffect {
-    pub peer: Peer,
+    pub peer: PeerCandidate,
     pub conn_id: ConnectionId,
     pub local_use: MiniProtocolUse,
     pub at: Instant,
@@ -275,7 +291,7 @@ impl ExternalEffectAPI for RecordLocalUseAppliedEffect {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RecordRemoteUseEffect {
-    pub peer: Peer,
+    pub peer: PeerCandidate,
     pub conn_id: ConnectionId,
     pub protocol: RemoteProtocol,
     pub active: bool,
@@ -295,7 +311,7 @@ impl ExternalEffectAPI for RecordRemoteUseEffect {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RecordKeepaliveRttEffect {
-    pub peer: Peer,
+    pub peer: PeerCandidate,
     pub rtt: Duration,
     pub at: Instant,
 }
@@ -313,7 +329,7 @@ impl ExternalEffectAPI for RecordKeepaliveRttEffect {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RecordSharedPeersEffect {
-    pub from: Peer,
+    pub from: PeerCandidate,
     pub addrs: Vec<SocketAddr>,
     pub at: Instant,
 }
@@ -331,7 +347,7 @@ impl ExternalEffectAPI for RecordSharedPeersEffect {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RecordShareRequestServedEffect {
-    pub requester: Peer,
+    pub requester: PeerCandidate,
     pub amount: u8,
     pub at: Instant,
 }
@@ -349,7 +365,7 @@ impl ExternalEffectAPI for RecordShareRequestServedEffect {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RecordUninterestingEffect {
-    pub peer: Peer,
+    pub peer: PeerCandidate,
     pub conn_id: ConnectionId,
     pub at: Instant,
 }
@@ -367,7 +383,7 @@ impl ExternalEffectAPI for RecordUninterestingEffect {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RecordIdleCloseEffect {
-    pub peer: Peer,
+    pub peer: PeerCandidate,
     pub at: Instant,
 }
 
@@ -384,7 +400,7 @@ impl ExternalEffectAPI for RecordIdleCloseEffect {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct QuerySharePeersEffect {
-    pub requester: Peer,
+    pub requester: PeerCandidate,
     pub amount: u8,
     pub now: Instant,
 }
@@ -404,7 +420,7 @@ impl ExternalEffectAPI for QuerySharePeersEffect {
 mod tests {
     use std::{net::SocketAddr, sync::Arc, time::Duration};
 
-    use amaru_kernel::Peer;
+    use amaru_kernel::{Peer, PeerCandidate};
     use amaru_ouroboros::{
         CloseReason, ConnectionDirection, ConnectionId, ConnectionRecord, MiniProtocolUse, PeerTrackingResource,
         RemoteInitiators,
@@ -435,10 +451,11 @@ mod tests {
         resources.put::<PeerTrackingResource>(recorder.clone());
 
         let alice = Peer::for_test(3201);
+        let candidate = PeerCandidate::from(alice);
         let at = clock(4, 8);
         let seen = observed_at(at);
         let conn = ConnectionRecord {
-            peer: alice,
+            peer: candidate.clone(),
             conn_id: ConnectionId::initial(),
             direction: ConnectionDirection::Inbound,
             full_duplex: true,
@@ -453,39 +470,40 @@ mod tests {
 
         drive(Box::new(RecordConnectionEstablishedEffect { conn: conn.clone(), at }));
         drive(Box::new(RecordConnectionClosedEffect {
-            peer: alice,
+            peer: candidate.clone(),
             conn_id: conn.conn_id,
             reason: CloseReason::BearerEnded,
             at,
         }));
-        drive(Box::new(RecordConnectFailedEffect { peer: alice, at }));
+        drive(Box::new(RecordConnectFailedEffect { peer: candidate.clone(), at }));
         drive(Box::new(RecordLocalUseAppliedEffect {
-            peer: alice,
+            peer: candidate.clone(),
             conn_id: conn.conn_id,
             local_use: MiniProtocolUse::Diffusion,
             at,
         }));
-        drive(Box::new(RecordKeepaliveRttEffect { peer: alice, rtt: Duration::from_millis(15), at }));
-        drive(Box::new(RecordSharedPeersEffect { from: alice, addrs: vec![addr], at }));
-        drive(Box::new(RecordShareRequestServedEffect { requester: alice, amount: 4, at }));
-        drive(Box::new(RecordUninterestingEffect { peer: alice, conn_id: conn.conn_id, at }));
-        drive(Box::new(RecordIdleCloseEffect { peer: alice, at }));
+        drive(Box::new(RecordKeepaliveRttEffect { peer: candidate.clone(), rtt: Duration::from_millis(15), at }));
+        drive(Box::new(RecordSharedPeersEffect { from: candidate.clone(), addrs: vec![addr], at }));
+        drive(Box::new(RecordShareRequestServedEffect { requester: candidate.clone(), amount: 4, at }));
+        drive(Box::new(RecordUninterestingEffect { peer: candidate.clone(), conn_id: conn.conn_id, at }));
+        drive(Box::new(RecordIdleCloseEffect { peer: candidate.clone(), at }));
         let response = rt.block_on(
-            (Box::new(QuerySharePeersEffect { requester: alice, amount: 4, now: at }) as Box<dyn ExternalEffect>)
+            (Box::new(QuerySharePeersEffect { requester: candidate.clone(), amount: 4, now: at })
+                as Box<dyn ExternalEffect>)
                 .run(resources.clone()),
         );
         let addrs = *response.cast::<Vec<SocketAddr>>().expect("share reply");
 
         assert_eq!(recorder.established(), vec![(conn.clone(), seen)]);
-        assert_eq!(recorder.closed(), vec![(alice, conn.conn_id, CloseReason::BearerEnded, seen)]);
-        assert_eq!(recorder.connect_failures(), vec![(alice, seen)]);
-        assert_eq!(recorder.local_uses(), vec![(alice, conn.conn_id, MiniProtocolUse::Diffusion, seen)]);
-        assert_eq!(recorder.keepalives(), vec![(alice, Duration::from_millis(15), seen)]);
-        assert_eq!(recorder.shared_peers(), vec![(alice, vec![addr], seen)]);
-        assert_eq!(recorder.share_requests(), vec![(alice, 4, seen)]);
-        assert_eq!(recorder.uninteresting(), vec![(alice, conn.conn_id, seen)]);
-        assert_eq!(recorder.idle_closes(), vec![(alice, seen)]);
-        assert_eq!(recorder.share_queries(), vec![(alice, 4, seen)]);
+        assert_eq!(recorder.closed(), vec![(candidate.clone(), conn.conn_id, CloseReason::BearerEnded, seen)]);
+        assert_eq!(recorder.connect_failures(), vec![(candidate.clone(), seen)]);
+        assert_eq!(recorder.local_uses(), vec![(candidate.clone(), conn.conn_id, MiniProtocolUse::Diffusion, seen)]);
+        assert_eq!(recorder.keepalives(), vec![(candidate.clone(), Duration::from_millis(15), seen)]);
+        assert_eq!(recorder.shared_peers(), vec![(candidate.clone(), vec![addr], seen)]);
+        assert_eq!(recorder.share_requests(), vec![(candidate.clone(), 4, seen)]);
+        assert_eq!(recorder.uninteresting(), vec![(candidate.clone(), conn.conn_id, seen)]);
+        assert_eq!(recorder.idle_closes(), vec![(candidate.clone(), seen)]);
+        assert_eq!(recorder.share_queries(), vec![(candidate.clone(), 4, seen)]);
         assert_eq!(addrs, vec![reply]);
     }
 }

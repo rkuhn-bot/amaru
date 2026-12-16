@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-use amaru_kernel::{EraName, NetworkPoint, Peer, Point};
+use amaru_kernel::{EraName, NetworkPoint, Peer, PeerCandidate, Point};
 use amaru_observability::{CarriedHeader, Instrument, TraceContext, debug_span, info};
 use amaru_ouroboros::{ConnectionId, RemoteProtocol};
 use amaru_ouroboros_traits::{FindAncestorOnBestChainResult, NextBestChainHeader};
@@ -146,7 +146,7 @@ impl StageState<ResponderState, Responder> for ChainSyncResponder {
     async fn after_send(mut self, eff: &Effects<Inputs<Self::LocalIn>>) -> Self {
         if let Some(active) = self.note_remote_active.take() {
             let remote_use = PeerTrack::new(eff)
-                .note_remote_protocol(self.peer, self.conn_id, RemoteProtocol::ChainSync, active)
+                .note_remote_protocol(PeerCandidate::from(self.peer), self.conn_id, RemoteProtocol::ChainSync, active)
                 .await;
             crate::connection::notify_remote_use(eff, &self.notify, remote_use).await;
         }

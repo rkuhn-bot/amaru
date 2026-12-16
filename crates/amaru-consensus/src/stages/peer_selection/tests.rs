@@ -496,7 +496,7 @@ fn connect_and_close_between_ticks_resolves_on_the_next_round() {
     let mut peers = PeerPerformance::new();
     peers.record_connection_established(
         ConnectionRecord {
-            peer: gone,
+            peer: PeerCandidate::from(gone),
             conn_id,
             direction: ConnectionDirection::Outbound,
             full_duplex: false,
@@ -939,7 +939,7 @@ fn a_repeated_uninteresting_mark_keeps_the_demotion_deadline() {
 
     let performance = running.resources().get::<ResourcePerformance>().expect("performance").clone();
     performance.record_uninteresting(
-        peer,
+        PeerCandidate::from(peer),
         conn_id,
         ObservedAt::new(Duration::from_secs(SIM_INITIAL_CLOCK_SECS), start_in_era().relative_time),
     );
@@ -1468,7 +1468,7 @@ fn observed_now() -> ObservedAt {
 
 fn cold_inbound(peer: Peer, conn_id: ConnectionId, full_duplex: bool) -> ConnectionRecord {
     ConnectionRecord {
-        peer,
+        peer: PeerCandidate::from(peer),
         conn_id,
         direction: ConnectionDirection::Inbound,
         full_duplex,
@@ -1533,7 +1533,7 @@ fn a_demoted_diffusion_bearer_stays_until_local_use_is_none() {
     }
 
     let performance = running.resources().get::<ResourcePerformance>().expect("performance").clone();
-    performance.record_local_use_applied(peer, conn_id, MiniProtocolUse::None, observed_now());
+    performance.record_local_use_applied(PeerCandidate::from(peer), conn_id, MiniProtocolUse::None, observed_now());
     // The query is behind the record on the same worker, so the view has the new use.
     prep.rt.block_on(performance.remote_use(conn_id));
     drive_until(&mut running, past + Duration::from_secs(1));
@@ -1639,7 +1639,13 @@ fn a_duplex_cold_deadline_is_cancelled_when_remote_use_rises() {
     );
 
     let performance = running.resources().get::<ResourcePerformance>().expect("performance").clone();
-    prep.rt.block_on(performance.record_remote_use(peer, conn_id, RemoteProtocol::KeepAlive, true, observed_now()));
+    prep.rt.block_on(performance.record_remote_use(
+        PeerCandidate::from(peer),
+        conn_id,
+        RemoteProtocol::KeepAlive,
+        true,
+        observed_now(),
+    ));
     drive_until(&mut running, sim_t0() + Duration::from_secs(1));
 
     assert!(disconnects(&running).is_empty());

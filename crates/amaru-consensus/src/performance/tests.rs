@@ -1318,7 +1318,7 @@ fn connection_record(
     advertisable: bool,
 ) -> ConnectionRecord {
     ConnectionRecord {
-        peer: socket(peer),
+        peer: peer.clone(),
         conn_id,
         direction: ConnectionDirection::Outbound,
         full_duplex: false,
@@ -1398,7 +1398,7 @@ fn close_for_unknown_connection_or_other_peer_changes_nothing() {
     peers.record_connection_closed(&alice, id_b, CloseReason::BearerEnded, at);
     peers.record_connection_closed(&bob, id_a, CloseReason::LocalDisconnect, observed(3, 0));
 
-    assert_eq!(peers.connection(id_a).map(|conn| conn.peer), Some(socket(&alice)));
+    assert_eq!(peers.connection(id_a).map(|conn| conn.peer.clone()), Some(alice.clone()));
     assert!(!peers.snapshot(&alice).expect("row").tips.is_empty());
     assert!(peers.last_close(&alice).is_none());
     assert!(peers.last_close(&bob).is_none());
@@ -1676,14 +1676,14 @@ fn install_shares_one_worker_and_a_later_query_sees_the_write() {
     let donor = Peer::for_test(4101);
     let other = Peer::for_test(4102);
     let asker = Peer::for_test(4103);
-    rt.block_on(tracking.record_shared_peers(donor, vec![SocketAddr::from(other)], at));
+    rt.block_on(tracking.record_shared_peers(PeerCandidate::from(donor), vec![SocketAddr::from(other)], at));
     let flags_response = rt.block_on(Box::new(Performance::share_flags(alice.clone())).run(resources));
     let flags = *flags_response.cast::<Option<PeerShareFlags>>().expect("share flags");
     assert_eq!(
         flags,
         Some(PeerShareFlags { ever_connected: true, advertisable: true, failure_count: 0, adversarial: false })
     );
-    let shared = rt.block_on(tracking.query_share_peers(asker, 1, at));
+    let shared = rt.block_on(tracking.query_share_peers(PeerCandidate::from(asker), 1, at));
     assert_eq!(shared, vec![SocketAddr::from(other)]);
 }
 
@@ -1934,7 +1934,7 @@ fn instrumented_worker_queue_wait() {
             reply: established_tx,
         }));
         perf.submit(PerformanceOp::Peer(PeerOp::RecordConnectionClosed {
-            peer: who,
+            peer: key,
             conn_id: id,
             reason: CloseReason::BearerEnded,
             at,
@@ -1999,10 +1999,10 @@ fn a_remote_share_request_keeps_the_same_addresses() {
         Performance::with_peer_sources(static_peers, BTreeSet::new(), ledger_candidates, mix, Default::default())
             .install(&resources);
     let tracking = resources.get::<PeerTrackingResource>().expect("peer tracking").clone();
-    tracking.record_connect_failed(failed, at);
+    tracking.record_connect_failed(PeerCandidate::from(failed), at);
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("runtime");
-    let after = rt.block_on(tracking.query_share_peers(requester, 20, at));
-    let again = rt.block_on(tracking.query_share_peers(requester, 20, at));
+    let after = rt.block_on(tracking.query_share_peers(PeerCandidate::from(requester), 20, at));
+    let again = rt.block_on(tracking.query_share_peers(PeerCandidate::from(requester), 20, at));
 
     assert_eq!(after, before, "the resource reply diverged from the previous share sample");
     assert_eq!(again, after);

@@ -19,7 +19,7 @@
 
 use std::net::SocketAddr;
 
-use amaru_kernel::Peer;
+use amaru_kernel::{Peer, PeerCandidate};
 use amaru_observability::{Instrument, debug_span, info};
 use amaru_ouroboros::{ConnectionId, RemoteProtocol};
 use amaru_pure_stage::{DeserializerGuards, Effects, StageRef, Void};
@@ -152,19 +152,24 @@ impl StageState<State, Responder> for PeerSharingResponder {
                 let span = debug_span!(protocols::peer_sharing::responder::PEER_SHARING_RESPONDER_STAGE, amount);
                 async move {
                     let remote_use = PeerTrack::new(eff)
-                        .note_remote_protocol(self.peer, self.conn_id, RemoteProtocol::PeerSharing, true)
+                        .note_remote_protocol(
+                            PeerCandidate::from(self.peer),
+                            self.conn_id,
+                            RemoteProtocol::PeerSharing,
+                            true,
+                        )
                         .await;
                     crate::connection::notify_remote_use(eff, &self.notify, remote_use).await;
                     let peer = self.peer;
                     let now = eff.clock().await;
                     let track = PeerTrack::new(eff);
                     let peers = include_own_address(
-                        track.query_share_peers(peer, amount, now).await,
+                        track.query_share_peers(PeerCandidate::from(peer), amount, now).await,
                         self.own_address,
                         amount,
                         peer,
                     );
-                    track.record_share_request_served(peer, amount, now).await;
+                    track.record_share_request_served(PeerCandidate::from(peer), amount, now).await;
                     let peers_list = peers.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
                     let count = peers.len();
                     info!(
@@ -181,7 +186,12 @@ impl StageState<State, Responder> for PeerSharingResponder {
             }
             ResponderResult::Done => {
                 let remote_use = PeerTrack::new(eff)
-                    .note_remote_protocol(self.peer, self.conn_id, RemoteProtocol::PeerSharing, false)
+                    .note_remote_protocol(
+                        PeerCandidate::from(self.peer),
+                        self.conn_id,
+                        RemoteProtocol::PeerSharing,
+                        false,
+                    )
                     .await;
                 crate::connection::notify_remote_use(eff, &self.notify, remote_use).await;
                 Ok((None, self))
