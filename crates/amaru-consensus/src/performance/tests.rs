@@ -26,7 +26,7 @@ use std::{
 use amaru_kernel::{BlockHeight, HeaderHash, Peer, PeerCandidate, Point, Slot};
 use amaru_observability::{CborConsoleEventFormat, console_field_formatter, debug, info};
 use amaru_ouroboros::{
-    CloseReason, ConnectionDirection, ConnectionId, ConnectionRecord, MiniProtocolUse, ObservedAt,
+    CloseReason, ConnectionDirection, ConnectionId, ConnectionRecord, MiniProtocolUse, ObservedAt, PeerResolutions,
     PeerTrackingResource, RemoteInitiators, RemoteProtocol,
 };
 use amaru_pure_stage::{ExternalEffect, Instant, Resources};
@@ -386,6 +386,7 @@ fn failed_hostname_is_offered_when_nothing_better_remains() {
         BTreeSet::new(),
         PeerMix::parse("snapshot~1@10s").unwrap(),
     );
+    record_resolution(&mut peers, &host, &resolved);
     peers.note_dial(PeerSource::Snapshot, &host, &resolved, t(0));
     peers.record_connection_failure(&resolved, t(0));
 
@@ -417,6 +418,7 @@ fn open_slots_fill_worse_scores_after_better_ones() {
         BTreeSet::new(),
         PeerMix::parse("snapshot~1@10s").unwrap(),
     );
+    record_resolution(&mut peers, &failed, &resolved);
     peers.note_dial(PeerSource::Snapshot, &failed, &resolved, t(0));
     peers.record_connection_failure(&resolved, t(0));
 
@@ -647,7 +649,7 @@ fn outbound_selection_skips_excluded_unresolved_host() {
 }
 
 #[test]
-fn note_dial_keeps_hostname_in_pool_and_marks_origin() {
+fn a_static_resolution_marks_the_socket_static() {
     use std::collections::BTreeSet;
 
     use amaru_kernel::PeerCandidate;
@@ -662,8 +664,10 @@ fn note_dial_keeps_hostname_in_pool_and_marks_origin() {
         BTreeSet::new(),
         PeerMix::parse("static~1").unwrap(),
     );
-    peers.note_dial(PeerSource::Static, &host, &resolved, t(1));
-    assert!(peers.is_static_peer(&resolved));
+    record_resolution(&mut peers, &host, &resolved);
+    assert!(peers.is_static_peer(&resolved), "the socket takes the name's pool");
+    peers.note_dial(PeerSource::Ledger, &host, &resolved, t(1));
+    assert!(peers.is_static_peer(&resolved), "a dial does not replace the pool source");
     let picked = peers.select_outbound(SelectOutboundParams {
         open: 1,
         excluded: BTreeSet::new(),
@@ -672,6 +676,70 @@ fn note_dial_keeps_hostname_in_pool_and_marks_origin() {
         now: t(1),
     });
     assert!(picked.outbound.is_empty(), "a static hostname is not a mix dial");
+}
+
+#[test]
+fn a_name_is_scored_by_its_latest_resolution() {
+    use std::collections::BTreeSet;
+
+    use amaru_kernel::PeerCandidate;
+
+    use crate::performance::{PeerMix, PeerSource};
+
+    let named = PeerCandidate::host("named.example".parse().unwrap(), 3001);
+    let clean = PeerCandidate::host("clean.example".parse().unwrap(), 3001);
+    let failed_addr = peer("10.1.0.1:3001");
+    let fresh_addr = peer("10.2.0.2:3001");
+    let (writer, reader) = PeerResolutions::new();
+    writer.record(named.clone(), vec![(0, socket(&failed_addr))]);
+    let mut peers = PeerPerformance::with_sources(
+        BTreeSet::new(),
+        BTreeSet::from([named.clone(), clean.clone()]),
+        BTreeSet::new(),
+        PeerMix::parse("snapshot~1").unwrap(),
+    );
+    peers.bind_resolutions(reader);
+    peers.note_dial(PeerSource::Snapshot, &named, &failed_addr, t(0));
+    peers.record_connection_failure(&failed_addr, t(0));
+
+    for seed in 0..20u8 {
+        let picked = peers.select_outbound(select_one([seed; 32]));
+        assert_eq!(picked.outbound[0].candidate, clean, "seed {seed} scored the failed address");
+    }
+
+    // Head is the fresh address even though its priority is worse than the failed one.
+    writer.record(named.clone(), vec![(20, socket(&fresh_addr)), (0, socket(&failed_addr))]);
+    peers.note_dial(PeerSource::Ledger, &named, &failed_addr, t(1));
+    let mut saw_named = false;
+    let mut saw_clean = false;
+    for seed in 0..20u8 {
+        let picked = &peers.select_outbound(select_one([seed; 32])).outbound[0].candidate;
+        if picked == &named {
+            saw_named = true;
+        } else if picked == &clean {
+            saw_clean = true;
+        } else {
+            panic!("unexpected pick {picked:?}");
+        }
+    }
+    assert!(saw_named, "the latest head is the fresh address, not the dialled failure");
+    assert!(saw_clean, "the clean name stays in the same score bucket");
+}
+
+fn select_one(seed: [u8; 32]) -> crate::performance::SelectOutboundParams {
+    crate::performance::SelectOutboundParams {
+        open: 1,
+        excluded: BTreeSet::new(),
+        eligible_inbound: 0,
+        seed,
+        now: t(1),
+    }
+}
+
+fn record_resolution(peers: &mut PeerPerformance, candidate: &PeerCandidate, address: &PeerCandidate) {
+    let (writer, reader) = PeerResolutions::new();
+    writer.record(candidate.clone(), vec![(0, socket(address))]);
+    peers.bind_resolutions(reader);
 }
 
 #[test]
