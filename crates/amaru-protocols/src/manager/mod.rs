@@ -81,6 +81,11 @@ pub enum ManagerMessage {
     ConnectionDied(Peer, ConnectionId, Role),
     /// INTERNAL message sent by the accept stage after accepting a new connection.
     Accepted(Peer, ConnectionId),
+    /// INTERNAL message: an outbound socket is already connected.
+    ///
+    /// The manager owns the socket from here. It claims the outbound slot and
+    /// starts the connection stage. The connector still reports [`Self::ConnectionResult`].
+    Dialed(Peer, ConnectionId),
     /// INTERNAL Sent by the connection stage after a successful handshake.
     /// The manager records the bearer, including full-duplex status, on the performance resource.
     HandshakeComplete {
@@ -116,6 +121,7 @@ impl ManagerMessage {
             ManagerMessage::ConnectionResult { .. } => "ConnectionResult",
             ManagerMessage::ConnectionDied(..) => "ConnectionDied",
             ManagerMessage::Accepted(..) => "Accepted",
+            ManagerMessage::Dialed(..) => "Dialed",
             ManagerMessage::HandshakeComplete { .. } => "HandshakeComplete",
             ManagerMessage::SetLocalUse { .. } => "SetLocalUse",
             ManagerMessage::RememberStatic(_) => "RememberStatic",
@@ -157,6 +163,12 @@ impl ManagerMessage {
 /// does not retry. After a successful connection and handshake, the bearer is written the same way.
 /// When the connection dies, the close is written and the manager does **not** redial. Peer
 /// selection decides whether to `AddPeer` again.
+///
+/// An already connected outbound socket is handed over with [`ManagerMessage::Dialed`]. The
+/// manager owns that socket from then on and starts the connection stage the same way as a
+/// successful connect. A handover is refused when that peer's outbound slot is already held,
+/// or when the connection id is already outstanding: the socket is closed once and no stage
+/// starts.
 ///
 /// A message that names a [`ConnectionId`] is applied only while that id is still outstanding:
 /// the handshake has not finished, or the bearer is live. A handshake, death, disconnect, or
@@ -207,6 +219,11 @@ enum OutboundState {
     Scheduled {
         attempt: u64,
         conn_id: Option<ConnectionId>,
+    },
+    /// An outbound socket was handed over already connected. The connection stage is running
+    /// and the handshake has not finished.
+    Handshaking {
+        conn_id: ConnectionId,
     },
     Connected {
         conn_id: ConnectionId,
@@ -436,7 +453,7 @@ where
     async fn add_peer(&mut self, peer: Peer, eff: &Effects<ManagerMessage>) {
         let already_dialing = matches!(
             self.peers.get(&peer).map(|state| &state.outbound),
-            Some(OutboundState::Connected { .. } | OutboundState::Scheduled { .. })
+            Some(OutboundState::Connected { .. } | OutboundState::Scheduled { .. } | OutboundState::Handshaking { .. },)
         );
         if already_dialing {
             info!(protocols::manager::peer::CONNECT_DISCARDED, peer, reason = "already_connected_or_scheduled");
@@ -517,6 +534,27 @@ where
         if let Some(state) = self.peers.get_mut(&peer) {
             state.outbound = OutboundState::Scheduled { attempt, conn_id: Some(conn_id) };
         }
+        info!(protocols::manager::peer::CONNECTED, peer, conn_id = conn_id.as_u64());
+        self.start_connection_stage(eff, peer, conn_id, ConnectionDirection::Outbound, None).await;
+    }
+
+    /// Take an already connected outbound socket.
+    ///
+    /// The slot is [`OutboundState::Handshaking`] until the handshake finishes. A peer that
+    /// already has a dial or a connection, or a connection id that is already outstanding,
+    /// keeps its state: the socket is closed once and no stage starts.
+    async fn dialed(&mut self, peer: Peer, conn_id: ConnectionId, eff: &Effects<ManagerMessage>) {
+        let occupied = matches!(
+            self.peers.get(&peer).map(|state| &state.outbound),
+            Some(OutboundState::Connected { .. } | OutboundState::Scheduled { .. } | OutboundState::Handshaking { .. })
+        );
+        if occupied || self.outstanding(conn_id) {
+            let reason = if self.outstanding(conn_id) { "connection_outstanding" } else { "outbound_slot_occupied" };
+            debug!(protocols::manager::peer::DISCONNECT_IGNORED, peer, reason, conn_id = conn_id.as_u64());
+            close_connection(eff, &peer, conn_id).await;
+            return;
+        }
+        self.peers.entry(peer).or_default().outbound = OutboundState::Handshaking { conn_id };
         info!(protocols::manager::peer::CONNECTED, peer, conn_id = conn_id.as_u64());
         self.start_connection_stage(eff, peer, conn_id, ConnectionDirection::Outbound, None).await;
     }
@@ -746,6 +784,7 @@ where
             ConnectionDirection::Outbound => {
                 let bound_here = match &state.outbound {
                     OutboundState::Scheduled { conn_id: Some(bound), .. } => *bound == conn_id,
+                    OutboundState::Handshaking { conn_id: bound } => *bound == conn_id,
                     OutboundState::None
                     | OutboundState::Scheduled { conn_id: None, .. }
                     | OutboundState::Connected { .. } => false,
@@ -803,7 +842,7 @@ where
         let inbound = entry.inbound.map(|conn_id| (conn_id, "inbound"));
         let outbound = match entry.outbound {
             OutboundState::Connected { conn_id } => Some((conn_id, "outbound")),
-            OutboundState::None | OutboundState::Scheduled { .. } => None,
+            OutboundState::None | OutboundState::Scheduled { .. } | OutboundState::Handshaking { .. } => None,
         };
         // Both bearers of the peer leave `connections` before the counts are reported once.
         let live: Vec<_> = inbound
@@ -850,10 +889,11 @@ where
             conn_id = conn_id.as_u64()
         );
         let is_current = pending.direction == ConnectionDirection::Outbound
-            && matches!(
-                self.peers.get(&peer).map(|state| &state.outbound),
-                Some(OutboundState::Scheduled { conn_id: Some(id), .. }) if *id == conn_id
-            );
+            && match self.peers.get(&peer).map(|state| &state.outbound) {
+                Some(OutboundState::Scheduled { conn_id: Some(id), .. }) if *id == conn_id => true,
+                Some(OutboundState::Handshaking { conn_id: id }) if *id == conn_id => true,
+                _ => false,
+            };
         if is_current {
             self.abandon_attempt(peer, eff).await;
         }
@@ -1012,6 +1052,9 @@ where
             ManagerMessage::Accepted(peer, conn_id) => {
                 let span = debug_span!(protocols::manager::peer::ACCEPTED, peer, conn_id = conn_id.as_u64());
                 manager.accepted(peer, conn_id, &eff).instrument(span.into()).await;
+            }
+            ManagerMessage::Dialed(peer, conn_id) => {
+                manager.dialed(peer, conn_id, &eff).await;
             }
             ManagerMessage::RemovePeer(peer) => {
                 let span = debug_span!(protocols::manager::peer::REMOVE, peer);
