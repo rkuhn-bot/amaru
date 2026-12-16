@@ -36,6 +36,7 @@ use amaru_ouroboros::{
 };
 use amaru_protocols::{
     chainsync::{ChainSyncInitiatorMsg, InitiatorMessage, InitiatorResult},
+    dialer::{self, DialerMsg},
     manager::{Manager, ManagerConfig, ManagerMessage},
     metrics_effects::ResourceMeter,
     peer_tracking::InMemoryPeerTracking,
@@ -265,9 +266,12 @@ pub fn build_injector_peer(
         ),
     );
     let manager_ref = manager.without_state();
+    let dialer_stage = stage_graph.stage("dialer", dialer::stage);
+    let dialer_stage = stage_graph
+        .wire_up(dialer_stage, dialer::Dialer::new(ManagerConfig::default().connection_timeout, manager_ref.clone()));
     stage_graph
-        .preload(&manager_ref, [ManagerMessage::AddPeer(Peer::try_from(injector)?)])
-        .map_err(|_| anyhow::anyhow!("failed to preload injector peer AddPeer"))?;
+        .preload(&dialer_stage, [DialerMsg::Dial(Peer::try_from(injector)?)])
+        .map_err(|_| anyhow::anyhow!("failed to preload injector peer dial"))?;
     Ok(stage_graph.run(tokio_handle))
 }
 

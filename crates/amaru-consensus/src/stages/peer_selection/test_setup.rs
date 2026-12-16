@@ -23,7 +23,7 @@ use amaru_ouroboros::{
     ConnectionDirection, ConnectionId, ConnectionRecord, FakeResolver, NON_SRV_PRIORITY, ObservedAt, PeerTracking,
     RemoteInitiators, ResolverResource,
 };
-use amaru_protocols::{connection::MiniProtocolUse, manager::ManagerMessage};
+use amaru_protocols::{connection::MiniProtocolUse, dialer::DialerMsg, manager::ManagerMessage};
 use amaru_pure_stage::{
     DeserializerGuards, Instant, ScheduleId, StageGraph, StageRef,
     simulation::{Blocked, Run, SimulationRunning, running::OverrideResult},
@@ -91,10 +91,11 @@ pub fn test_prep(static_names: &[&str]) -> TestPrep {
 
 pub fn test_prep_with_snapshot(static_names: &[&str], snapshot_names: &[&str]) -> TestPrep {
     let manager = StageRef::named_for_tests("manager");
+    let dialer = StageRef::named_for_tests("dialer");
     let static_peers: BTreeSet<Peer> = static_names.iter().map(|n| TestPrep::peer(n)).collect();
     let snapshot_candidates: BTreeSet<Peer> = snapshot_names.iter().map(|n| TestPrep::peer(n)).collect();
     let peer_mix = crate::performance::PeerMix::default();
-    let state = PeerSelection::new(manager, 3, 10, cooldown_duration());
+    let state = PeerSelection::new(manager, dialer, 3, 10, cooldown_duration());
     TestPrep {
         state,
         rt: crate::stages::test_utils::test_runtime(),
@@ -120,6 +121,7 @@ pub fn register_guards() -> DeserializerGuards {
         amaru_pure_stage::register_data_deserializer::<PeerSelection>().boxed(),
         amaru_pure_stage::register_data_deserializer::<PeerSelectionMsg>().boxed(),
         amaru_pure_stage::register_data_deserializer::<ManagerMessage>().boxed(),
+        amaru_pure_stage::register_data_deserializer::<DialerMsg>().boxed(),
         amaru_pure_stage::register_data_deserializer::<ScheduleId>().boxed(),
         amaru_pure_stage::register_effect_deserializer::<GenerateRandomSeed>().boxed(),
         amaru_pure_stage::register_effect_deserializer::<crate::performance::ClearPeerAvailabilityEffect>().boxed(),
