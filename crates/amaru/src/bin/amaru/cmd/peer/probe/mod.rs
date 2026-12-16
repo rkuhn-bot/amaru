@@ -467,7 +467,8 @@ async fn run(args: Args) -> anyhow::Result<()> {
 
     let mut reports = Vec::with_capacity(candidates.len());
     for candidate in &candidates {
-        let peers: Vec<Peer> = resolver.resolve(candidate).await.into_iter().map(|(_, peer)| peer).collect();
+        let peers: Vec<Peer> =
+            resolver.resolve(candidate).await.alternatives.into_iter().map(|(_, peer)| peer).collect();
         if peers.is_empty() {
             reports.push(probe_resolve_failed(candidate, &args, stream, color));
             continue;

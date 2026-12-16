@@ -184,6 +184,7 @@ impl PeerSelection {
         eff: &Effects<PeerSelectionMsg>,
         budget: &mut super::SendBudget,
     ) {
+        let failures = self.failure_deadlines(eff).await;
         let candidates: Vec<PeerCandidate> = self.static_candidates.iter().cloned().collect();
         let mut dials = Vec::new();
         for candidate in candidates {
@@ -201,7 +202,7 @@ impl PeerSelection {
             let step = static_step(&StaticLook {
                 needs_resolution: literal_resolution(&candidate, &alternatives).is_none(),
                 pending_or_backoff: self.pending_resolve.contains(&candidate)
-                    || self.resolve_backoff.get(&candidate).is_some_and(|until| *until > now),
+                    || failures.get(&candidate).is_some_and(|until| *until > now),
                 held: self.dial_holdoff.get(&candidate).is_some_and(|until| *until > now),
                 suppressed: peer.is_some_and(|peer| self.suppress_until(peer, now).is_some()),
                 outbound_dialing,

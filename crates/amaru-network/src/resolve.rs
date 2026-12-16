@@ -22,7 +22,9 @@
 //! effect keeps the first alternative; probe uses the whole list.
 //!
 //! A missing or unreadable config fails construction. Lookup failures stay
-//! per-candidate: the list is empty and the reason is logged.
+//! per-candidate: the list is empty and the reason is returned. The caller
+//! logs that reason once. A target that fails inside a successful SRV lookup
+//! is not a failure of the candidate.
 
 use std::{
     collections::BTreeSet,
@@ -32,7 +34,7 @@ use std::{
 
 use amaru_kernel::{DnsName, Peer, PeerCandidate};
 use amaru_observability::warn;
-use amaru_ouroboros::{NON_SRV_PRIORITY, Resolver};
+use amaru_ouroboros::{LookupResult, NON_SRV_PRIORITY, Resolver};
 use amaru_pure_stage::BoxFuture;
 use hickory_resolver::{
     TokioResolver,
@@ -75,19 +77,34 @@ impl SystemResolver {
 }
 
 impl Resolver for SystemResolver {
-    fn resolve(&self, candidate: &PeerCandidate) -> BoxFuture<'static, Vec<(u16, Peer)>> {
+    fn resolve(&self, candidate: &PeerCandidate) -> BoxFuture<'static, LookupResult> {
         let candidate = candidate.clone();
         let dns = self.dns.clone();
         Box::pin(async move { lookup(&dns, &candidate).await })
     }
 }
 
-async fn lookup(dns: &TokioResolver, candidate: &PeerCandidate) -> Vec<(u16, Peer)> {
+enum HostLookup {
+    Found(Peer),
+    Failed {
+        candidate: String,
+        reason: String,
+    },
+    /// No address, and this path does not produce a resolve failure.
+    ///
+    /// A literal address that [`first_viable_peer`] rejects already emitted
+    /// `ADDRESS_REJECTED`.
+    Empty,
+}
+
+async fn lookup(dns: &TokioResolver, candidate: &PeerCandidate) -> LookupResult {
     match candidate {
-        PeerCandidate::Socket(peer) => vec![(NON_SRV_PRIORITY, *peer)],
-        PeerCandidate::Host { host, port } => {
-            resolve_host(host.as_str(), *port).await.into_iter().map(|peer| (NON_SRV_PRIORITY, peer)).collect()
-        }
+        PeerCandidate::Socket(peer) => LookupResult::addresses(vec![(NON_SRV_PRIORITY, *peer)]),
+        PeerCandidate::Host { host, port } => match resolve_host(host.as_str(), *port).await {
+            HostLookup::Found(peer) => LookupResult::addresses(vec![(NON_SRV_PRIORITY, peer)]),
+            HostLookup::Failed { candidate, reason } => LookupResult::failed(candidate, reason),
+            HostLookup::Empty => LookupResult::addresses(Vec::new()),
+        },
         PeerCandidate::Srv { name } => resolve_srv(dns, name).await,
     }
 }
@@ -130,64 +147,47 @@ fn ordered_usable_srv(records: impl IntoIterator<Item = SrvChoice>) -> Vec<SrvCh
 /// The query name is the one specified on [`Resolver`](amaru_ouroboros::Resolver).
 /// Every usable target that resolves to a peer is returned, in that priority
 /// order, with duplicate addresses dropped.
-async fn resolve_srv(dns: &TokioResolver, name: &DnsName) -> Vec<(u16, Peer)> {
+async fn resolve_srv(dns: &TokioResolver, name: &DnsName) -> LookupResult {
     let query = cardano_srv_name(name);
     let lookup = match dns.srv_lookup(query.as_str()).await {
         Ok(lookup) => lookup,
-        Err(error) => {
-            warn!(
-                protocols::peer_selection::peer::RESOLVE_FAILED,
-                candidate = query.as_str(),
-                reason = error.to_string()
-            );
-            return Vec::new();
-        }
+        Err(error) => return LookupResult::failed(query, error.to_string()),
     };
     let records = ordered_usable_srv(lookup.answers().iter().filter_map(srv_choice));
     let mut peers = Vec::new();
     let mut seen = BTreeSet::new();
     for record in records {
-        if let Some(peer) = resolve_host(&record.target, record.port).await
+        if let HostLookup::Found(peer) = resolve_host(&record.target, record.port).await
             && seen.insert(peer)
         {
             peers.push((record.priority, peer));
         }
     }
-    if peers.is_empty() {
-        warn!(
-            protocols::peer_selection::peer::RESOLVE_FAILED,
-            candidate = query.as_str(),
-            reason = "no viable SRV address"
-        );
-    }
-    peers
+    if peers.is_empty() { LookupResult::failed(query, "no viable SRV address") } else { LookupResult::addresses(peers) }
 }
 
-async fn resolve_host(host: &str, port: u16) -> Option<Peer> {
+async fn resolve_host(host: &str, port: u16) -> HostLookup {
     if let Ok(ip) = host.parse::<IpAddr>() {
-        return first_viable_peer(std::iter::once(SocketAddr::new(ip, port)));
+        return match first_viable_peer(std::iter::once(SocketAddr::new(ip, port))) {
+            Some(peer) => HostLookup::Found(peer),
+            None => HostLookup::Empty,
+        };
     }
-    let lookup = format!("{host}:{port}");
-    let addrs = match tokio::net::lookup_host(&lookup).await {
-        Ok(addrs) => addrs,
-        Err(error) => {
-            warn!(
-                protocols::peer_selection::peer::RESOLVE_FAILED,
-                candidate = lookup.as_str(),
-                reason = error.to_string()
-            );
-            return None;
+    let candidate = format!("{host}:{port}");
+    let addrs = {
+        let looked_up = tokio::net::lookup_host(candidate.as_str()).await;
+        match looked_up {
+            Ok(addrs) => Ok(addrs.collect::<Vec<_>>()),
+            Err(error) => Err(error.to_string()),
         }
     };
-    let peer = first_viable_peer(addrs);
-    if peer.is_none() {
-        warn!(
-            protocols::peer_selection::peer::RESOLVE_FAILED,
-            candidate = lookup.as_str(),
-            reason = "no viable address"
-        );
+    match addrs {
+        Ok(addrs) => match first_viable_peer(addrs) {
+            Some(peer) => HostLookup::Found(peer),
+            None => HostLookup::Failed { candidate, reason: "no viable address".to_string() },
+        },
+        Err(reason) => HostLookup::Failed { candidate, reason },
     }
-    peer
 }
 
 /// CIP-0155 query name from [`Resolver`](amaru_ouroboros::Resolver).
@@ -259,7 +259,10 @@ mod tests {
         let resolver = SystemResolver::from_system().expect("test hosts have a system DNS resolver");
         let _again = SystemResolver::from_system().expect("a second resolver loads the system config on its own");
         let peer = Peer::try_from(v4(1, 3001)).unwrap();
-        assert_eq!(ready(resolver.resolve(&PeerCandidate::socket(peer))), vec![(NON_SRV_PRIORITY, peer)]);
+        assert_eq!(
+            ready(resolver.resolve(&PeerCandidate::socket(peer))),
+            LookupResult::addresses(vec![(NON_SRV_PRIORITY, peer)])
+        );
     }
 
     #[test]

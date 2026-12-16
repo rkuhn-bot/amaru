@@ -44,14 +44,13 @@ pub use crate::performance::{PeerMix, PeerMixParseError};
 use crate::{
     effects::{GenerateRandomSeed, Ledger, LedgerOps, ResolvePeerCandidate, ResolvePeerCandidateResult},
     performance::{
-        ChurnRank, DialOutcome, PeerView, Performance, QueryAlternativesEffect, QueryCandidateNamesEffect,
+        ChurnRank, DialOutcome, NoteResolveFailureEffect, NoteResolveSuccessEffect, PeerView, Performance,
+        QueryAlternativesEffect, QueryCandidateNamesEffect, QueryResolveFailuresEffect, RetainResolveFailuresEffect,
         SelectOutboundParams, SelectUsing, UninterestingMark, ViewConnection,
     },
 };
 
 const STATIC_PEER_BAN_PERIOD: Duration = Duration::from_secs(10);
-/// Backoff after a failed Host/SRV lookup before that candidate may be picked again.
-const RESOLUTION_RETRY_DELAY: Duration = Duration::from_secs(30);
 /// Caught-up churn interval before fuzz (Haskell default).
 const CHURN_INTERVAL_BASE: Duration = Duration::from_secs(3300);
 /// Extra delay drawn uniformly from `0..=CHURN_INTERVAL_FUZZ`.
@@ -185,8 +184,10 @@ enum OutboundIntent {
 /// Peer selection stage for the Amaru consensus node.
 ///
 /// Outbound candidate sources and the admin peer-mix formula live in the performance resource.
-/// This stage stores desired bearers, in-flight dials, and deadlines. It asks the resource for a
-/// view and for outbound inputs; sampling and churn ranking run here, after those copies return.
+/// This stage stores desired bearers, in-flight dials, and deadlines. A failed name's retry time
+/// lives in the resolutions mapping; this stage reads it through a query and still wakes when it
+/// expires. It asks the resource for a view and for outbound inputs; sampling and churn ranking
+/// run here, after those copies return.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PeerSelection {
     target_upstream_peers: usize,
@@ -202,8 +203,6 @@ pub struct PeerSelection {
     pending_resolve: BTreeSet<PeerCandidate>,
     /// Host/SRV candidates bound to the socket of a live dial.
     bound: BTreeMap<PeerCandidate, Peer>,
-    /// Failed Host/SRV lookups that must not be re-selected until the stored instant.
-    resolve_backoff: BTreeMap<PeerCandidate, Instant>,
     /// Candidates not dialled again until this instant.
     dial_holdoff: BTreeMap<PeerCandidate, Instant>,
     /// Latest close instant already applied for a peer. A later view that repeats that close does
@@ -238,7 +237,6 @@ impl PartialEq for PeerSelection {
             && self.outbound_peers == other.outbound_peers
             && self.pending_resolve == other.pending_resolve
             && self.bound == other.bound
-            && self.resolve_backoff == other.resolve_backoff
             && self.dial_holdoff == other.dial_holdoff
             && self.applied_close == other.applied_close
             && self.disconnect_sent == other.disconnect_sent
@@ -305,7 +303,6 @@ impl PeerSelection {
             outbound_peers: BTreeMap::new(),
             pending_resolve: BTreeSet::new(),
             bound: BTreeMap::new(),
-            resolve_backoff: BTreeMap::new(),
             dial_holdoff: BTreeMap::new(),
             applied_close: BTreeMap::new(),
             disconnect_sent: BTreeSet::new(),
@@ -755,9 +752,9 @@ impl PeerSelection {
     async fn regulate_peers(&mut self, now: Instant, eff: &Effects<PeerSelectionMsg>, budget: &mut SendBudget) {
         self.promote_eligible_maintenance(now, eff, budget).await;
         let occupancy = self.using_occupancy(eff).await;
+        eff.external(RetainResolveFailuresEffect::new(now)).await;
         if occupancy >= self.target_upstream_peers {
             self.dial_holdoff.retain(|_, until| *until > now);
-            self.resolve_backoff.retain(|_, until| *until > now);
             return;
         }
         let open = self.target_upstream_peers - occupancy;
@@ -777,8 +774,7 @@ impl PeerSelection {
         }
         excluded.extend(self.pending_resolve.iter().cloned());
         excluded.extend(self.bound.keys().cloned());
-        self.resolve_backoff.retain(|_, until| *until > now);
-        excluded.extend(self.resolve_backoff.keys().cloned());
+        excluded.extend(self.failure_deadlines(eff).await.into_keys());
         self.dial_holdoff.retain(|_, until| *until > now);
         excluded.extend(self.dial_holdoff.keys().cloned());
         excluded.extend(self.static_candidates.iter().cloned());
@@ -1183,10 +1179,14 @@ impl PeerSelection {
         inbound.chain(outbound)
     }
 
-    fn due(&self, now: Instant) -> bool {
+    async fn failure_deadlines(&self, eff: &Effects<PeerSelectionMsg>) -> BTreeMap<PeerCandidate, Instant> {
+        eff.external(QueryResolveFailuresEffect).await.deadlines
+    }
+
+    fn due(&self, now: Instant, failures: &BTreeMap<PeerCandidate, Instant>) -> bool {
         self.cooldowns.cooldown_until.values().any(|until| *until <= now)
             || self.dial_holdoff.values().any(|until| *until <= now)
-            || self.resolve_backoff.values().any(|until| *until <= now)
+            || failures.values().any(|until| *until <= now)
             || self.demoted_until.values().any(|until| *until <= now)
             || self.remote_cold_deadlines().any(|until| until <= now)
             || self.next_churn_at.is_some_and(|at| at <= now)
@@ -1212,7 +1212,7 @@ impl PeerSelection {
             })
     }
 
-    fn earliest_future(&self, now: Instant) -> Option<Instant> {
+    fn earliest_future(&self, now: Instant, failures: &BTreeMap<PeerCandidate, Instant>) -> Option<Instant> {
         let mut best: Option<Instant> = None;
         let mut consider = |when: Instant| {
             if when <= now {
@@ -1229,7 +1229,7 @@ impl PeerSelection {
         for when in self.dial_holdoff.values().copied() {
             consider(when);
         }
-        for when in self.resolve_backoff.values().copied() {
+        for when in failures.values().copied() {
             consider(when);
         }
         for when in self.demoted_until.values().copied() {
@@ -1271,19 +1271,24 @@ impl PeerSelection {
         best
     }
 
-    fn arm_delay(&self, now: Instant) -> Duration {
-        self.earliest_future(now).map(|when| when.saturating_since(now)).unwrap_or(TICK_INTERVAL).min(TICK_INTERVAL)
+    fn arm_delay(&self, now: Instant, failures: &BTreeMap<PeerCandidate, Instant>) -> Duration {
+        self.earliest_future(now, failures)
+            .map(|when| when.saturating_since(now))
+            .unwrap_or(TICK_INTERVAL)
+            .min(TICK_INTERVAL)
     }
 
     async fn arm_timeout(&self, eff: &Effects<PeerSelectionMsg>) {
         let now = eff.clock().await;
-        eff.set_timeout(self.arm_delay(now), PeerSelectionMsg::Tick).await;
+        let failures = self.failure_deadlines(eff).await;
+        eff.set_timeout(self.arm_delay(now, &failures), PeerSelectionMsg::Tick).await;
     }
 
     async fn on_tick(&mut self, eff: &Effects<PeerSelectionMsg>) {
         let now = eff.clock().await;
         let view = eff.external(Performance::query_peer_view(self.seen_generation)).await;
-        let full = view.is_some() || self.due(now);
+        let failures = self.failure_deadlines(eff).await;
+        let full = view.is_some() || self.due(now, &failures);
         trace!(protocols::peer_selection::TICK, full);
         if !full {
             return;
@@ -1450,21 +1455,15 @@ pub async fn stage(mut state: PeerSelection, msg: PeerSelectionMsg, eff: Effects
         }
         PeerSelectionMsg::Resolved(ResolvePeerCandidateResult { candidate, origin, peer }) => {
             state.pending_resolve.remove(&candidate);
+            let now = eff.clock().await;
             let Some(peer) = peer else {
-                let now = eff.clock().await;
-                state.resolve_backoff.insert(candidate, now + RESOLUTION_RETRY_DELAY);
+                eff.external(NoteResolveFailureEffect::new(candidate, now)).await;
                 let mut budget = state.budget();
                 state.regulate_peers(now, &eff, &mut budget).await;
                 state.arm_timeout(&eff).await;
                 return state;
             };
-            info!(
-                protocols::peer_selection::peer::RESOLVED,
-                candidate = candidate.to_string(),
-                origin = origin.as_str(),
-                peer,
-            );
-            let now = eff.clock().await;
+            eff.external(NoteResolveSuccessEffect::new(candidate.clone(), now)).await;
             let mut budget = state.budget();
             if origin == crate::performance::PeerSource::Static {
                 if let Some(previous) = state.replace_static_resolution(&candidate, peer, &eff).await {

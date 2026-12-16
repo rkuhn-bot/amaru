@@ -14,7 +14,8 @@
 
 //! Detached name resolution.
 //!
-//! The effect records the resolver's alternatives and returns the first one.
-//! Its implementation lives with the resolutions writer.
+//! The effect records the resolver's alternatives, emits the resolution event,
+//! and returns the first address. Its implementation lives with the resolutions
+//! writer.
 
 pub use crate::performance::{ResolvePeerCandidate, ResolvePeerCandidateResult};
