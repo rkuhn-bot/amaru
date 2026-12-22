@@ -58,6 +58,10 @@ pub struct TestPrep {
     /// Mock DNS. The installed [`FakeResolver`] returns these peers in set order
     /// at [`NON_SRV_PRIORITY`]. The resolve effect keeps the first.
     pub resolve: BTreeMap<PeerCandidate, BTreeSet<Peer>>,
+    /// Written into the resolutions table after install, before the stage runs.
+    /// This is the mapping a resolve effect would already have recorded. It does
+    /// not replace [`Self::resolve`].
+    pub resolutions: BTreeMap<PeerCandidate, Vec<(u16, Peer)>>,
     /// When set, `QueryPeerView` returns this view instead of reading the resource.
     pub scripted_view: Option<crate::performance::PeerView>,
     /// Recorded on the resource before the stage runs. A new candidate bumps the generation.
@@ -97,6 +101,7 @@ pub fn test_prep_with_snapshot(static_names: &[&str], snapshot_names: &[&str]) -
         ledger_candidates: BTreeSet::new(),
         peer_mix,
         resolve: BTreeMap::new(),
+        resolutions: BTreeMap::new(),
         scripted_view: None,
         learned_share: None,
         established: None,
@@ -234,6 +239,9 @@ fn setup_preload_with_mode(
                 .collect();
             resources.put::<ResolverResource>(Arc::new(FakeResolver::new(alternatives)));
             crate::performance::install_peer_resolutions(resources);
+            for (candidate, alternatives) in &prep.resolutions {
+                crate::performance::record_resolution(resources, candidate.clone(), alternatives.clone());
+            }
         },
         |running| {
             running.use_virtual_child_stages(true);
