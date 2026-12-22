@@ -221,7 +221,7 @@ async fn connection_steps_down_through_maintenance_and_is_removed() -> anyhow::R
     sender.send(ManagerMessage::SetLocalUse { peer, conn_id, local_use: MiniProtocolUse::None }).await.unwrap();
     wait_for_local_use(&tracking, Some(conn_id), MiniProtocolUse::None).await?;
 
-    sender.send(ManagerMessage::RemovePeer(peer)).await.unwrap();
+    sender.send(ManagerMessage::Disconnect(peer, conn_id)).await.unwrap();
     wait_for_close(&tracking, conn_id).await?;
     let uses = recorded_uses(&tracking);
     let diffusion = uses.iter().position(|(_, use_of)| *use_of == MiniProtocolUse::Diffusion);
@@ -288,8 +288,8 @@ async fn wait_for_established(tracking: &InMemoryPeerTracking) -> anyhow::Result
 async fn wait_for_close(tracking: &InMemoryPeerTracking, conn_id: ConnectionId) -> anyhow::Result<()> {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
     loop {
-        if tracking.closed().iter().any(|(_, id, reason, _)| *id == conn_id && *reason == CloseReason::LocalDisconnect)
-        {
+        // Disconnect asks the stage to stop. The close is recorded when that stage ends.
+        if tracking.closed().iter().any(|(_, id, reason, _)| *id == conn_id && *reason == CloseReason::BearerEnded) {
             return Ok(());
         }
         if tokio::time::Instant::now() >= deadline {
