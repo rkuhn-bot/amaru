@@ -29,7 +29,7 @@ mod view;
 use std::collections::{BTreeMap, BTreeSet};
 
 use amaru_kernel::{HeaderHash, Peer, PeerCandidate};
-use amaru_ouroboros::ConnectionId;
+use amaru_ouroboros::{ConnectionId, PeerResolutions};
 use amaru_pure_stage::Instant;
 pub use claims::{BlockClaim, ClaimKind, FetchPeerSet, PeerSnapshot, SelectPeersParams};
 use claims::{ClaimMeta, ParentInfo};
@@ -78,10 +78,11 @@ pub struct PeerPerformance {
     shared_peers: BTreeSet<PeerCandidate>,
     snapshot_candidates: BTreeSet<PeerCandidate>,
     ledger_candidates: BTreeSet<PeerCandidate>,
-    /// Origin of a dialed socket, for malus half-life after Host/SRV resolution.
-    peer_origin: BTreeMap<PeerCandidate, PeerSource>,
-    /// Last address obtained for a candidate; used only to score Host/SRV on later picks.
-    last_peer: BTreeMap<PeerCandidate, Peer>,
+    /// Latest successful resolutions. Scoring, source, and retention read this.
+    ///
+    /// `None` in a unit test that never binds a table. The node worker holds the same
+    /// read handle the resolve effect writes.
+    resolutions: Option<PeerResolutions>,
     /// Established bearers. Absent after close.
     connections: BTreeMap<ConnectionId, connections::LiveConnection>,
     /// Only the latest close for each peer is kept; an earlier close is replaced.
@@ -110,8 +111,6 @@ pub struct PeerPerformance {
     shared_cursor: Option<(Instant, PeerCandidate)>,
     /// Hashes each peer claims, so dropping one peer does not scan every hash.
     claim_index: BTreeMap<PeerCandidate, BTreeSet<HeaderHash>>,
-    /// Candidates whose last resolved address is this socket.
-    last_peer_by_peer: BTreeMap<PeerCandidate, BTreeSet<PeerCandidate>>,
     /// Advances when a lifecycle write, a ledger-candidate replacement, a share ingest that adds
     /// candidates, or an intersection-not-found mark changes what selection reads.
     generation: u64,
@@ -141,5 +140,24 @@ impl PeerPerformance {
         peer_mix: PeerMix,
     ) -> Self {
         Self { static_peers, snapshot_candidates, ledger_candidates, peer_mix, ..Self::default() }
+    }
+
+    /// Use `resolutions` for name scoring, source, and retention.
+    ///
+    /// The caller keeps the writer. The node path binds the handle the resolve effect writes.
+    pub(crate) fn bind_resolutions(&mut self, resolutions: PeerResolutions) {
+        self.resolutions = Some(resolutions);
+    }
+
+    /// First address of the latest successful resolution, in stored order.
+    ///
+    /// That head is the address a dial uses. Priorities are not re-sorted here.
+    pub(super) fn latest_resolved_peer(&self, candidate: &PeerCandidate) -> Option<Peer> {
+        self.resolutions.as_ref()?.alternatives(candidate).first().map(|(_, peer)| *peer)
+    }
+
+    /// Names whose latest successful resolution lists `peer`.
+    pub(super) fn names_resolving_to(&self, peer: &Peer) -> BTreeSet<PeerCandidate> {
+        self.resolutions.as_ref().map(|resolutions| resolutions.names_of(peer)).unwrap_or_default()
     }
 }
