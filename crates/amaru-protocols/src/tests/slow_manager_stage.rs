@@ -26,7 +26,6 @@ use crate::{
 /// all the data that the initiator is requesting. This is useful for testing the reconnection logic.
 pub async fn slow_manager_stage(manager: Manager, msg: ManagerMessage, eff: Effects<ManagerMessage>) -> Manager {
     match msg {
-        ManagerMessage::AddPeer(_) => {}
         ManagerMessage::ConnectionDied(_, _, _) => {}
         ManagerMessage::Accepted(_, _) => {
             // Wait for some time before proceeding to simulate a slow manager
@@ -39,7 +38,6 @@ pub async fn slow_manager_stage(manager: Manager, msg: ManagerMessage, eff: Effe
         ManagerMessage::Listen(_) => {}
         ManagerMessage::NewTip(_, _) => {}
         ManagerMessage::FetchBlocks { .. } => {}
-        ManagerMessage::ConnectionResult { .. } => {}
         ManagerMessage::Dialed(_, _) => {}
         ManagerMessage::SetLocalUse { .. } => {}
         ManagerMessage::RememberStatic(_) => {}
