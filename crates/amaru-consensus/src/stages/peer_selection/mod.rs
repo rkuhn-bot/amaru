@@ -35,7 +35,7 @@ use std::{
 use amaru_kernel::{BlockHeight, Peer, PeerCandidate};
 use amaru_observability::{CarriedHeader, Instrument, TraceContext, debug, debug_span, info, trace, warn};
 use amaru_ouroboros::{ConnectionDirection, ConnectionId, ObservedAt};
-use amaru_protocols::{connection::MiniProtocolUse, manager::ManagerMessage};
+use amaru_protocols::{connection::MiniProtocolUse, dialer::DialerMsg, manager::ManagerMessage};
 use amaru_pure_stage::{Effects, Instant, StageRef};
 
 mod static_peers;
@@ -99,7 +99,7 @@ fn viewed_peer(candidate: &PeerCandidate) -> Peer {
     crate::performance::literal_socket(candidate).unwrap_or_else(|| unreachable!("view row is a socket"))
 }
 
-/// How many manager commands one round may send.
+/// How many commands one round may send to the manager and the dialer.
 struct SendBudget {
     left: usize,
 }
@@ -119,6 +119,15 @@ impl SendBudget {
             return false;
         }
         eff.send(manager, msg).await;
+        self.left -= 1;
+        true
+    }
+
+    async fn send_dial(&mut self, eff: &Effects<PeerSelectionMsg>, dialer: &StageRef<DialerMsg>, peer: Peer) -> bool {
+        if self.left == 0 {
+            return false;
+        }
+        eff.send(dialer, DialerMsg::Dial(peer)).await;
         self.left -= 1;
         true
     }
@@ -193,6 +202,8 @@ pub struct PeerSelection {
     target_upstream_peers: usize,
     target_downstream_peers: usize,
     manager: StageRef<ManagerMessage>,
+    /// Outbound connects. A finished dial is handed back to [`Self::manager`].
+    dialer: StageRef<DialerMsg>,
     peer_removal_cooldown: Duration,
     /// Outbound TCP connect budget. A dial with no outcome after this plus the lost-dial grace is lost.
     connection_timeout: Duration,
@@ -230,6 +241,7 @@ impl PartialEq for PeerSelection {
         self.target_upstream_peers == other.target_upstream_peers
             && self.target_downstream_peers == other.target_downstream_peers
             && self.manager == other.manager
+            && self.dialer == other.dialer
             && self.peer_removal_cooldown == other.peer_removal_cooldown
             && self.connection_timeout == other.connection_timeout
             && self.cooldowns == other.cooldowns
@@ -288,6 +300,7 @@ impl PeerSelection {
     /// constructing the [`Performance`] resource (`with_peer_sources`).
     pub fn new(
         manager: StageRef<ManagerMessage>,
+        dialer: StageRef<DialerMsg>,
         target_upstream_peers: usize,
         target_downstream_peers: usize,
         peer_removal_cooldown: Duration,
@@ -296,6 +309,7 @@ impl PeerSelection {
             target_upstream_peers,
             target_downstream_peers,
             manager,
+            dialer,
             peer_removal_cooldown,
             connection_timeout: DEFAULT_CONNECTION_TIMEOUT,
             cooldowns: Cooldowns::default(),
@@ -354,6 +368,7 @@ impl PeerSelection {
             );
         }
         if let Some(intent) = self.outbound_peers.remove(&peer) {
+            let dialing = matches!(intent, OutboundIntent::Dialing { .. });
             warn!(
                 protocols::peer_selection::peer::REMOVED,
                 peer,
@@ -363,6 +378,9 @@ impl PeerSelection {
             );
             self.unbind_peer(&peer);
             self.demoted_until.remove(&peer);
+            if dialing {
+                eff.send(&self.dialer, DialerMsg::Cancel(peer)).await;
+            }
         }
 
         eff.send(&self.manager, ManagerMessage::RemovePeer(peer)).await;
@@ -384,8 +402,8 @@ impl PeerSelection {
         eff: &Effects<PeerSelectionMsg>,
         budget: &mut SendBudget,
     ) -> bool {
-        let manager = self.manager.clone();
-        if !budget.send(eff, &manager, ManagerMessage::AddPeer(peer)).await {
+        let dialer = self.dialer.clone();
+        if !budget.send_dial(eff, &dialer, peer).await {
             return false;
         }
         eff.external(Performance::note_dial(origin, candidate.clone(), PeerCandidate::from(peer), now)).await;
@@ -846,7 +864,7 @@ impl PeerSelection {
             });
             // A duplex inbound already carries our initiators, so the dial is redundant.
             // A one-way inbound from a configured peer does not: dropping the dial here would
-            // make the next round send `AddPeer` again while the manager still has the first.
+            // make the next round send `Dial` again while the dialer still has the first.
             if let Some(inbound) = inbound {
                 let static_peer = self.is_static_peer(&peer, eff).await;
                 if !(static_peer && !inbound.full_duplex) {
@@ -1445,7 +1463,7 @@ pub async fn stage(mut state: PeerSelection, msg: PeerSelectionMsg, eff: Effects
             if !state.outbound_peers.contains_key(&peer) {
                 info!(protocols::peer_selection::peer::ADDED, peer, was_banned);
                 let now = eff.clock().await;
-                eff.send(&state.manager, ManagerMessage::AddPeer(peer)).await;
+                eff.send(&state.dialer, DialerMsg::Dial(peer)).await;
                 state
                     .outbound_peers
                     .insert(peer, OutboundIntent::Dialing { since: now, candidate: PeerCandidate::from(peer) });
