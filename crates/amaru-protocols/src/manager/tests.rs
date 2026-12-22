@@ -55,6 +55,8 @@ struct Harness {
     recorder: Arc<InMemoryPeerTracking>,
     /// Every connection manager gauge update the manager recorded, in order.
     connection_counts: Arc<Mutex<Vec<ConnectionManagerMetrics>>>,
+    /// Sockets the manager asked the network to close, in order.
+    closed: Arc<Mutex<Vec<ConnectionId>>>,
     _guards: amaru_pure_stage::DeserializerGuards,
 }
 
@@ -100,9 +102,14 @@ fn harness_with_static(config: ManagerConfig, static_peers: BTreeSet<Peer>) -> H
         )
         .with_static_peers(static_peers),
     );
+    let closed: Arc<Mutex<Vec<ConnectionId>>> = Arc::default();
+    let seen_closed = closed.clone();
     let rt = Runtime::new().expect("runtime");
     let mut running = network.run(rt.handle());
-    running.override_external_effect::<CloseEffect>(usize::MAX, |_| OverrideResult::handled(Ok(())));
+    running.override_external_effect::<CloseEffect>(usize::MAX, move |effect| {
+        seen_closed.lock().expect("closed sockets").push(effect.conn);
+        OverrideResult::handled(Ok(()))
+    });
     Harness {
         _rt: rt,
         manager,
@@ -113,8 +120,13 @@ fn harness_with_static(config: ManagerConfig, static_peers: BTreeSet<Peer>) -> H
         extra_rx,
         recorder,
         connection_counts,
+        closed,
         _guards,
     }
+}
+
+fn closed_ids(sim: &Harness) -> Vec<ConnectionId> {
+    sim.closed.lock().expect("closed sockets").clone()
 }
 
 fn handshake(
@@ -792,4 +804,113 @@ fn connection_counts_start_at_zero_when_listening() {
     sim.running.run(Run::skip_and_resolve()).assert_idle();
 
     assert_eq!(*sim.connection_counts.lock().expect("connection counts"), vec![counts(0, 0, 0, 0)]);
+}
+
+#[test]
+fn a_handed_over_socket_handshakes_as_the_outbound_connection() {
+    let mut sim = harness();
+    virtual_children(&mut sim);
+    let peer = Peer::for_test(4401);
+    let (conn_id, _) = ids();
+    sim.running.enqueue_msg(
+        &sim.manager,
+        [
+            ManagerMessage::Dialed(peer, conn_id),
+            handshake(peer, sim.connection.clone(), conn_id, Role::Initiator, true),
+        ],
+    );
+    sim.running.run(Run::skip_and_resolve()).assert_idle();
+
+    let at = observed_at(sim.running.now());
+    assert_eq!(
+        sim.recorder.established(),
+        vec![(record_for(peer, conn_id, ConnectionDirection::Outbound, true, MiniProtocolUse::Diffusion, at), at)]
+    );
+    assert!(sim.recorder.connect_failures().is_empty());
+    assert!(sim.recorder.closed().is_empty());
+    assert!(closed_ids(&sim).is_empty());
+    let state = sim.running.get_state(&sim.manager).expect("manager idle");
+    assert_eq!(state.peers[&peer].outbound, OutboundState::Connected { conn_id });
+    assert!(state.connections.contains_key(&conn_id));
+    assert!(state.pending.is_empty());
+}
+
+#[test]
+fn a_handover_into_an_occupied_slot_is_refused() {
+    let mut sim = harness();
+    virtual_children(&mut sim);
+    let dialing = Peer::for_test(4402);
+    let connected = Peer::for_test(4403);
+    let ids = id_n(3);
+    let (refused_dial, live, refused_live) = (ids[0], ids[1], ids[2]);
+    sim.running.enqueue_msg(
+        &sim.manager,
+        [
+            ManagerMessage::AddPeer(dialing),
+            ManagerMessage::Dialed(dialing, refused_dial),
+            ManagerMessage::AddPeer(connected),
+            connection_ok(connected, 2, live),
+            handshake(connected, sim.connection.clone(), live, Role::Initiator, true),
+            ManagerMessage::Dialed(connected, refused_live),
+        ],
+    );
+    sim.running.run(Run::skip_and_resolve()).assert_idle();
+
+    assert_eq!(closed_ids(&sim), vec![refused_dial, refused_live]);
+    assert!(sim.recorder.connect_failures().is_empty());
+    assert_eq!(sim.recorder.established().len(), 1);
+    assert_eq!(sim.recorder.established()[0].0.conn_id, live);
+    let state = sim.running.get_state(&sim.manager).expect("manager idle");
+    assert!(state.pending.is_empty());
+    assert!(!state.connections.contains_key(&refused_dial));
+    assert!(!state.connections.contains_key(&refused_live));
+    match &state.peers[&dialing].outbound {
+        OutboundState::Scheduled { attempt: 1, conn_id: None } => {}
+        other => panic!("the dial slot was replaced: {other:?}"),
+    }
+    assert_eq!(state.peers[&connected].outbound, OutboundState::Connected { conn_id: live });
+}
+
+#[test]
+fn a_handover_for_an_outstanding_id_is_refused() {
+    let mut sim = harness();
+    virtual_children(&mut sim);
+    let inbound = Peer::for_test(4404);
+    let outbound = Peer::for_test(4405);
+    let (conn_id, _) = ids();
+    sim.running.enqueue_msg(
+        &sim.manager,
+        [ManagerMessage::Accepted(inbound, conn_id), ManagerMessage::Dialed(outbound, conn_id)],
+    );
+    sim.running.run(Run::skip_and_resolve()).assert_idle();
+
+    assert_eq!(closed_ids(&sim), vec![conn_id]);
+    assert!(sim.recorder.connect_failures().is_empty());
+    assert!(sim.recorder.established().is_empty());
+    let state = sim.running.get_state(&sim.manager).expect("manager idle");
+    assert_eq!(state.pending[&conn_id].peer, inbound);
+    assert!(!state.peers.contains_key(&outbound));
+    assert!(!state.connections.contains_key(&conn_id));
+}
+
+#[test]
+fn a_handed_over_connection_that_dies_before_handshake_is_a_failed_dial() {
+    let mut sim = harness();
+    virtual_children(&mut sim);
+    let peer = Peer::for_test(4406);
+    let (conn_id, _) = ids();
+    sim.running.enqueue_msg(
+        &sim.manager,
+        [ManagerMessage::Dialed(peer, conn_id), ManagerMessage::ConnectionDied(peer, conn_id, Role::Initiator)],
+    );
+    sim.running.run(Run::skip_and_resolve()).assert_idle();
+
+    assert_eq!(sim.recorder.connect_failures().len(), 1);
+    assert_eq!(sim.recorder.connect_failures()[0].0, PeerCandidate::from(peer));
+    assert!(sim.recorder.established().is_empty());
+    assert!(sim.recorder.closed().is_empty());
+    assert_eq!(closed_ids(&sim), vec![conn_id]);
+    let state = sim.running.get_state(&sim.manager).expect("manager idle");
+    assert!(!state.peers.contains_key(&peer));
+    assert!(state.pending.is_empty());
 }
