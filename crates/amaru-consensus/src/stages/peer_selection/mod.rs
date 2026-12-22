@@ -64,6 +64,10 @@ const CHURN_INTERVAL_FUZZ: Duration = Duration::from_secs(600);
 const CHURN_FRACTION_PERCENT: usize = 20;
 /// After clean churn, the bearer stays; do not re-promote for this long.
 pub(crate) const CHURN_REPROMOTE_DELAY: Duration = Duration::from_secs(10);
+/// How long a socket a static name has left stays ineligible for promotion.
+/// The bearer is closing for at least this long. Once the deadline is due it is kept
+/// while that bearer still wants [`MiniProtocolUse::None`], and dropped with the bearer.
+pub(crate) const RETIRED_SOCKET_HOLD: Duration = Duration::from_secs(24 * 60 * 60);
 /// Retry Using after no usable intersection (which is not hostility).
 ///
 /// A bearer that reported no intersection is held off for this long when it closes, whether
@@ -708,7 +712,7 @@ impl PeerSelection {
         eff: &Effects<PeerSelectionMsg>,
         budget: &mut SendBudget,
     ) {
-        if self.demoted_until.get(&peer).is_some_and(|until| *until > now) {
+        if self.promotion_held(peer, now) {
             return;
         }
         self.demoted_until.remove(&peer);
@@ -769,7 +773,7 @@ impl PeerSelection {
             .map(|(peer, bearer)| {
                 let eligible = bearer.full_duplex
                     && bearer.wanted != MiniProtocolUse::Diffusion
-                    && !self.demoted_until.get(peer).is_some_and(|until| *until > now)
+                    && !self.promotion_held(*peer, now)
                     && !self.cooldowns.is_cooling(peer);
                 (*peer, bearer.id, eligible)
             })
@@ -1021,7 +1025,8 @@ impl PeerSelection {
                     }
                     self.carried_dial.remove(&peer);
                     self.unbind_peer(&peer);
-                    self.demoted_until.remove(&peer);
+                    // The inbound that parked this dial may still be lowered.
+                    self.forget_demotion(peer);
                     debug!(
                         protocols::peer_selection::peer::DISCONNECTED,
                         peer,
@@ -1094,7 +1099,8 @@ impl PeerSelection {
                 self.hold_static_close(peer, now, eff).await;
             }
             self.inbound_peers.remove(&peer);
-            self.demoted_until.remove(&peer);
+            // The outbound may still be lowered. Dropping the hold would promote it.
+            self.forget_demotion(peer);
             // An outbound still uses the bound name. With only this inbound, the name has to be
             // free so a later round can dial.
             if !self.outbound_peers.contains_key(&peer) {
@@ -1126,7 +1132,8 @@ impl PeerSelection {
             }
             self.outbound_peers.remove(&peer);
             self.unbind_peer(&peer);
-            self.demoted_until.remove(&peer);
+            // The inbound may still be lowered. Dropping the hold would promote it.
+            self.forget_demotion(peer);
             debug!(
                 protocols::peer_selection::peer::DISCONNECTED,
                 peer,
@@ -1312,17 +1319,32 @@ impl PeerSelection {
     }
 
     fn drop_bearer(&mut self, peer: Peer, conn_id: ConnectionId) {
+        let mut dropped = false;
         if self.inbound_peers.get(&peer).is_some_and(|bearer| bearer.id == conn_id) {
             self.inbound_peers.remove(&peer);
-            self.demoted_until.remove(&peer);
+            dropped = true;
         }
         if let Some(OutboundIntent::Connected(bearer)) = self.outbound_peers.get(&peer)
             && bearer.id == conn_id
         {
             self.outbound_peers.remove(&peer);
             self.unbind_peer(&peer);
-            self.demoted_until.remove(&peer);
+            dropped = true;
         }
+        if dropped {
+            self.forget_demotion(peer);
+        }
+    }
+
+    /// Forget a demotion once neither direction is still stopping.
+    ///
+    /// One bearer can leave the view while the other is lowered. Clearing the
+    /// hold at that moment lets promotion send Diffusion again.
+    fn forget_demotion(&mut self, peer: Peer) {
+        if self.closing_bearer(peer) {
+            return;
+        }
+        self.demoted_until.remove(&peer);
     }
 
     fn adopt_inbound(&mut self, conn: &ViewConnection) {
@@ -1619,7 +1641,35 @@ impl PeerSelection {
     }
 
     fn lift_due_demotions(&mut self, now: Instant) {
-        self.demoted_until.retain(|_, until| *until > now);
+        let due: Vec<Peer> = self
+            .demoted_until
+            .iter()
+            .filter(|(peer, until)| **until <= now && !self.closing_bearer(**peer))
+            .map(|(peer, _)| *peer)
+            .collect();
+        for peer in due {
+            self.demoted_until.remove(&peer);
+        }
+    }
+
+    /// A lowered bearer is still finishing its stop. Promoting it would send Diffusion again.
+    fn closing_bearer(&self, peer: Peer) -> bool {
+        let closing =
+            |bearer: &DesiredBearer| bearer.wanted == MiniProtocolUse::None && bearer.local_use_sent_at.is_some();
+        self.inbound_peers.get(&peer).is_some_and(closing)
+            || match self.outbound_peers.get(&peer) {
+                Some(OutboundIntent::Connected(bearer)) => closing(bearer),
+                Some(OutboundIntent::Dialing { .. }) | None => false,
+            }
+    }
+
+    /// A future demotion blocks promotion. A due one blocks it only while the bearer is closing.
+    fn promotion_held(&self, peer: Peer, now: Instant) -> bool {
+        match self.demoted_until.get(&peer) {
+            Some(until) if *until > now => true,
+            Some(_) => self.closing_bearer(peer),
+            None => false,
+        }
     }
 
     async fn run_round(&mut self, now: Instant, view: Option<PeerView>, eff: &Effects<PeerSelectionMsg>) {
