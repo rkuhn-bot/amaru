@@ -25,7 +25,7 @@
 
 use std::{net::SocketAddr, time::Duration};
 
-use amaru_kernel::Peer;
+use amaru_kernel::{Peer, PeerCandidate};
 use amaru_observability::{Instrument, debug, debug_span, info, warn};
 use amaru_ouroboros::ConnectionId;
 use amaru_pure_stage::{DeserializerGuards, Effects, ScheduleId, StageRef, Void};
@@ -235,7 +235,8 @@ impl StageState<State, Initiator> for PeerSharingInitiator {
                     }
                     let now = eff.clock().await;
                     let peers_list = peers.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ");
-                    let recorded = PeerTrack::new(eff).record_shared_peers(self.peer, peers, now).await;
+                    let recorded =
+                        PeerTrack::new(eff).record_shared_peers(PeerCandidate::from(self.peer), peers, now).await;
                     info!(
                         protocols::peer_selection::sharing::RECEIVED,
                         peer = self.peer,

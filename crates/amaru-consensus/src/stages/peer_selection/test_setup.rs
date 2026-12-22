@@ -189,7 +189,7 @@ fn setup_preload_with_mode(
             );
             if let Some((donor, addr)) = prep.learned_share {
                 prep.rt.block_on(performance.record_shared_peers(
-                    donor,
+                    PeerCandidate::from(donor),
                     vec![addr],
                     ObservedAt::new(Duration::ZERO, Duration::ZERO),
                 ));
@@ -198,7 +198,7 @@ fn setup_preload_with_mode(
             if let Some((peer, conn_id)) = prep.established {
                 prep.rt.block_on(performance.record_connection_established(
                     ConnectionRecord {
-                        peer,
+                        peer: PeerCandidate::from(peer),
                         conn_id,
                         direction: ConnectionDirection::Outbound,
                         full_duplex: false,
@@ -215,7 +215,7 @@ fn setup_preload_with_mode(
                 prep.rt.block_on(performance.record_connection_established(conn.clone(), at));
             }
             if let Some((peer, conn_id)) = prep.uninteresting {
-                performance.record_uninteresting(peer, conn_id, observed);
+                performance.record_uninteresting(PeerCandidate::from(peer), conn_id, observed);
             }
             if let Some(candidates) = prep.ledger_write.clone() {
                 performance.testing_replace_ledger_candidates(candidates);

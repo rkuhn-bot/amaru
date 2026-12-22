@@ -930,7 +930,7 @@ impl TrackPeers {
                 info!(consensus::chainsync::INTERSECT_NOT_FOUND, peer, highest = tip);
                 // Not a ban. Ending the session tears this bearer down; selection holds the peer off from the close.
                 let now = eff.clock().await;
-                PeerTrack::new(&eff).record_uninteresting(peer, conn_id, now).await;
+                PeerTrack::new(&eff).record_uninteresting(PeerCandidate::from(peer), conn_id, now).await;
                 eff.send(&handler, chainsync::InitiatorMessage::Done).await;
                 self.purge_connection(conn_id);
                 self.clear_availability_if_gone(&peer, &eff).await;

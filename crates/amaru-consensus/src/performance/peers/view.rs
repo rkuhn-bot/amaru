@@ -82,7 +82,7 @@ impl PeerPerformance {
         for live in self.connections.values() {
             let record = &live.record;
             connections.push(ViewConnection {
-                peer: PeerCandidate::from(record.peer),
+                peer: record.peer.clone(),
                 conn_id: record.conn_id,
                 direction: record.direction,
                 full_duplex: record.full_duplex,

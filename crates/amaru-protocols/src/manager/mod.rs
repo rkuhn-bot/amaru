@@ -20,7 +20,7 @@ use std::{
     time::Duration,
 };
 
-use amaru_kernel::{EraHistory, NetworkMagic, Peer, Point};
+use amaru_kernel::{EraHistory, NetworkMagic, Peer, PeerCandidate, Point};
 use amaru_metrics::protocol::ConnectionManagerMetrics;
 use amaru_observability::{CarriedHeader, Instrument, TraceContext, debug, debug_span, error, info};
 use amaru_ouroboros::{CloseReason, ConnectionDirection, ConnectionId, ConnectionRecord, MempoolMsg, RemoteInitiators};
@@ -1141,7 +1141,7 @@ async fn record_established(
 ) {
     let at = eff.clock().await;
     let conn = ConnectionRecord {
-        peer,
+        peer: PeerCandidate::from(peer),
         conn_id,
         direction,
         full_duplex,
@@ -1172,12 +1172,12 @@ async fn disconnect_live(
 
 async fn record_closed(eff: &Effects<ManagerMessage>, peer: Peer, conn_id: ConnectionId, reason: CloseReason) {
     let at = eff.clock().await;
-    PeerTrack::new(eff).record_connection_closed(peer, conn_id, reason, at).await;
+    PeerTrack::new(eff).record_connection_closed(PeerCandidate::from(peer), conn_id, reason, at).await;
 }
 
 async fn record_connect_failed(eff: &Effects<ManagerMessage>, peer: Peer) {
     let at = eff.clock().await;
-    PeerTrack::new(eff).record_connect_failed(peer, at).await;
+    PeerTrack::new(eff).record_connect_failed(PeerCandidate::from(peer), at).await;
 }
 
 /// Close the socket before the connection stage is asked to stop.

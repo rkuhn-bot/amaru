@@ -22,7 +22,7 @@ use std::{
 
 use ProtocolError::*;
 use TerminationCause::*;
-use amaru_kernel::{EraHistory, EraName, MempoolTransaction, Peer, TransactionId};
+use amaru_kernel::{EraHistory, EraName, MempoolTransaction, Peer, PeerCandidate, TransactionId};
 use amaru_observability::{Instrument, debug, debug_span, error, trace, warn};
 use amaru_ouroboros::{
     ConnectionId, MempoolInsertResult, MempoolMsg, MempoolSeqNo, RemoteProtocol, TxInsertResult, TxOrigin,
@@ -156,7 +156,12 @@ where
                 ResponderResult::Init => {
                     trace!(protocols::tx_submission::INITIALIZED);
                     let remote_use = PeerTrack::new(eff)
-                        .note_remote_protocol(self.peer, self.conn_id, RemoteProtocol::TxSubmission, true)
+                        .note_remote_protocol(
+                            PeerCandidate::from(self.peer),
+                            self.conn_id,
+                            RemoteProtocol::TxSubmission,
+                            true,
+                        )
                         .await;
                     crate::connection::notify_remote_use(eff, &self.notify, remote_use).await;
                     let action = self.initialize_state(&mempool).await;
@@ -188,7 +193,12 @@ where
                 }
                 ResponderResult::Done => {
                     let remote_use = PeerTrack::new(eff)
-                        .note_remote_protocol(self.peer, self.conn_id, RemoteProtocol::TxSubmission, false)
+                        .note_remote_protocol(
+                            PeerCandidate::from(self.peer),
+                            self.conn_id,
+                            RemoteProtocol::TxSubmission,
+                            false,
+                        )
                         .await;
                     crate::connection::notify_remote_use(eff, &self.notify, remote_use).await;
                     None

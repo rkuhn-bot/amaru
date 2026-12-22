@@ -162,17 +162,17 @@ pub(crate) enum PeerOp {
         reply: oneshot::Sender<()>,
     },
     RecordConnectionClosed {
-        peer: Peer,
+        peer: PeerCandidate,
         conn_id: ConnectionId,
         reason: CloseReason,
         at: ObservedAt,
     },
     RecordConnectFailed {
-        peer: Peer,
+        peer: PeerCandidate,
         at: ObservedAt,
     },
     RecordLocalUseApplied {
-        peer: Peer,
+        peer: PeerCandidate,
         conn_id: ConnectionId,
         local_use: MiniProtocolUse,
         at: ObservedAt,
@@ -185,7 +185,7 @@ pub(crate) enum PeerOp {
         reply: oneshot::Sender<MiniProtocolUse>,
     },
     RecordRemoteUse {
-        peer: Peer,
+        peer: PeerCandidate,
         conn_id: ConnectionId,
         protocol: RemoteProtocol,
         active: bool,
@@ -193,28 +193,28 @@ pub(crate) enum PeerOp {
         reply: oneshot::Sender<Option<MiniProtocolUse>>,
     },
     RecordKeepaliveSample {
-        peer: Peer,
+        peer: PeerCandidate,
         rtt: Duration,
         at: ObservedAt,
     },
     RecordSharedPeers {
-        from: Peer,
+        from: PeerCandidate,
         addrs: Vec<SocketAddr>,
         at: ObservedAt,
         reply: oneshot::Sender<SharedIngestResult>,
     },
     RecordShareRequestServed {
-        requester: Peer,
+        requester: PeerCandidate,
         amount: u8,
         at: ObservedAt,
     },
     RecordUninteresting {
-        peer: Peer,
+        peer: PeerCandidate,
         conn_id: ConnectionId,
         at: ObservedAt,
     },
     RecordIdleClose {
-        peer: Peer,
+        peer: PeerCandidate,
         at: ObservedAt,
     },
 }
@@ -379,15 +379,12 @@ fn dispatch_peer(peers: &mut PeerPerformance, headers: &mut HeaderPerformance, o
             let _ = reply.send(());
         }
         PeerOp::RecordConnectionClosed { peer, conn_id, reason, at } => {
-            let peer = PeerCandidate::from(peer);
             peers.record_connection_closed(&peer, conn_id, reason, at);
         }
         PeerOp::RecordConnectFailed { peer, at } => {
-            let peer = PeerCandidate::from(peer);
             peers.record_connect_failed(&peer, at);
         }
         PeerOp::RecordLocalUseApplied { peer, conn_id, local_use, at } => {
-            let peer = PeerCandidate::from(peer);
             peers.record_local_use_applied(&peer, conn_id, local_use, at);
         }
         PeerOp::MayInitiate { reply } => {
@@ -397,29 +394,23 @@ fn dispatch_peer(peers: &mut PeerPerformance, headers: &mut HeaderPerformance, o
             let _ = reply.send(peers.remote_use(conn_id));
         }
         PeerOp::RecordRemoteUse { peer, conn_id, protocol, active, at, reply } => {
-            let peer = PeerCandidate::from(peer);
             let changed = peers.record_remote_use(&peer, conn_id, protocol, active, at);
             let _ = reply.send(changed);
         }
         PeerOp::RecordKeepaliveSample { peer, rtt, at } => {
-            let peer = PeerCandidate::from(peer);
             peers.record_keepalive_sample(&peer, rtt, at);
         }
         PeerOp::RecordSharedPeers { from, addrs, at, reply } => {
-            let from = PeerCandidate::from(from);
             let result = peers.record_shared_peers(&from, &addrs, at);
             let _ = reply.send(result);
         }
         PeerOp::RecordShareRequestServed { requester, amount, at } => {
-            let requester = PeerCandidate::from(requester);
             peers.record_share_request_served(&requester, amount, at);
         }
         PeerOp::RecordUninteresting { peer, conn_id, at } => {
-            let peer = PeerCandidate::from(peer);
             peers.record_uninteresting(&peer, conn_id, at);
         }
         PeerOp::RecordIdleClose { peer, at } => {
-            let peer = PeerCandidate::from(peer);
             peers.record_idle_close(&peer, at);
         }
     }

@@ -19,7 +19,7 @@
 
 use std::time::Duration;
 
-use amaru_kernel::Peer;
+use amaru_kernel::{Peer, PeerCandidate};
 use amaru_observability::{Instrument, debug, debug_span};
 use amaru_ouroboros::ConnectionId;
 use amaru_pure_stage::{DeserializerGuards, Effects, Instant, StageRef, Void};
@@ -146,7 +146,9 @@ impl StageState<OneshotState, Initiator> for KeepAliveOneshotInitiator {
                             conn_id = self.conn_id.as_u64(),
                             round_trip_micros
                         );
-                        PeerTrack::new(eff).record_keepalive_rtt(self.peer, rtt, received_at).await;
+                        PeerTrack::new(eff)
+                            .record_keepalive_rtt(PeerCandidate::from(self.peer), rtt, received_at)
+                            .await;
                         eff.send(&self.report_to, OneshotResult::Response { cookie, round_trip: Some(rtt) }).await;
                     }
                     self.cookie = cookie.next();

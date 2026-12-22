@@ -14,7 +14,7 @@
 
 use std::{collections::BTreeSet, fmt, sync::Arc, time::Duration};
 
-use amaru_kernel::{EraHistory, NetworkMagic, Peer, Point};
+use amaru_kernel::{EraHistory, NetworkMagic, Peer, PeerCandidate, Point};
 use amaru_observability::{CarriedHeader, Instrument, TraceContext, debug_span, error, info, warn};
 use amaru_ouroboros::{ConnectionId, MempoolMsg, TxOrigin};
 use amaru_pure_stage::{DeserializerGuards, Effects, StageRef, Void, register_data_deserializer};
@@ -581,7 +581,7 @@ where
     let peer = params.peer;
     warn!(protocols::connection::INBOUND_IDLE, peer, conn_id = params.conn_id.as_u64(), reason = "no_remote_protocol");
     let at = eff.clock().await;
-    PeerTrack::new(eff).record_idle_close(peer, at).await;
+    PeerTrack::new(eff).record_idle_close(PeerCandidate::from(peer), at).await;
     if let Err(err) = Network::new(eff).reset(params.conn_id).await {
         error!(protocols::manager::peer::CLOSE_FAILED, peer, error = err.to_string());
     }
@@ -931,7 +931,9 @@ async fn notify_local_use<MempoolState>(
         conn_id = params.conn_id.as_u64(),
         local_use = s.actual_use.as_str(),
     );
-    PeerTrack::new(eff).record_local_use_applied(params.peer, params.conn_id, s.actual_use, at).await;
+    PeerTrack::new(eff)
+        .record_local_use_applied(PeerCandidate::from(params.peer), params.conn_id, s.actual_use, at)
+        .await;
 }
 
 pub(crate) async fn notify_remote_use<M: amaru_pure_stage::SendData>(
@@ -1208,7 +1210,7 @@ mod tests {
         if active {
             rt.block_on(recorder.record_connection_established(
                 amaru_ouroboros::ConnectionRecord {
-                    peer,
+                    peer: PeerCandidate::from(peer),
                     conn_id,
                     direction: amaru_ouroboros::ConnectionDirection::Inbound,
                     full_duplex: false,
@@ -1220,7 +1222,13 @@ mod tests {
                 at,
             ));
         }
-        rt.block_on(recorder.record_remote_use(peer, conn_id, amaru_ouroboros::RemoteProtocol::ChainSync, active, at));
+        rt.block_on(recorder.record_remote_use(
+            PeerCandidate::from(peer),
+            conn_id,
+            amaru_ouroboros::RemoteProtocol::ChainSync,
+            active,
+            at,
+        ));
     }
 
     /// A bearer above the soft limit still moves its own use, and does not write that use
