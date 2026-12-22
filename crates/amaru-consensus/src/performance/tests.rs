@@ -575,23 +575,23 @@ fn a_close_remembers_an_uninteresting_mark() {
     let view = peers.query_peer_view(0).expect("generation moved");
     assert!(
         matches!(
-            view.closes.get(&socket(&alice)).copied(),
+            view.closes.get(&alice).copied(),
             Some(DialOutcome::Closed { conn_id, uninteresting: false, .. }) if conn_id == other
         ),
         "a different bearer does not make this close uninteresting: {:?}",
-        view.closes.get(&socket(&alice))
+        view.closes.get(&alice)
     );
-    assert!(view.uninteresting.iter().any(|mark| mark.peer == socket(&alice) && mark.conn_id == id));
+    assert!(view.uninteresting.iter().any(|mark| mark.peer == alice && mark.conn_id == id));
 
     peers.record_connection_closed(&alice, id, CloseReason::BearerEnded, observed(3, 0));
     let view = peers.query_peer_view(0).expect("close moved the generation");
     assert!(
         matches!(
-            view.closes.get(&socket(&alice)).copied(),
+            view.closes.get(&alice).copied(),
             Some(DialOutcome::Closed { conn_id, uninteresting: true, .. }) if conn_id == id
         ),
         "the close keeps the mark that belonged to this bearer: {:?}",
-        view.closes.get(&socket(&alice))
+        view.closes.get(&alice)
     );
     assert!(view.uninteresting.iter().all(|mark| mark.conn_id != id));
 }
@@ -788,13 +788,13 @@ fn later_announcer_is_selected_when_the_first_is_excluded() {
 
     peers.record_header_announcement(&bob, tip(1, 1), None, t(2));
     let mut again = select(vec![hash(1)], 3);
-    again.exclude = vec![socket(&alice)];
+    again.exclude = vec![alice.clone()];
     let second = peers.select_peers_for_fetch(again);
     assert!(!second.weak);
     assert_eq!(second.peers, vec![socket(&bob)]);
 
     let mut nobody = select(vec![hash(1)], 3);
-    nobody.exclude = vec![socket(&alice), socket(&bob)];
+    nobody.exclude = vec![alice.clone(), bob.clone()];
     let third = peers.select_peers_for_fetch(nobody);
     assert!(third.weak);
     assert!(third.peers.is_empty());
@@ -1114,7 +1114,7 @@ fn effect_constructors_mutate_resource_via_run() {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
 
     let alice = peer("alice");
-    let effect = Performance::record_intersection(socket(&alice), tip(7, 7), None, t(1));
+    let effect = Performance::record_intersection(alice.clone(), tip(7, 7), None, t(1));
     let _ = rt.block_on(Box::new(effect).run(resources.clone()));
 
     let select_effect = Performance::select_peers_for_fetch(select(vec![hash(7)], 5));
@@ -1200,14 +1200,26 @@ fn capture_blockperf(filter: &str, live: bool) -> String {
         let point = tip(9, 4);
         let peers: Vec<Peer> = (1..=4).map(|port| Peer::for_test(3000 + port)).collect();
         for peer in &peers {
-            let effect = Performance::record_header_announcement(*peer, point, None, t(1), 0, Duration::ZERO, false);
+            let effect = Performance::record_header_announcement(
+                PeerCandidate::from(*peer),
+                point,
+                None,
+                t(1),
+                0,
+                Duration::ZERO,
+                false,
+            );
             rt.block_on(Box::new(effect).run(resources.clone()));
         }
-        let asked = Performance::record_peers_asked(vec![body], peers[..2].to_vec(), t(2));
+        let asked = Performance::record_peers_asked(
+            vec![body],
+            peers[..2].iter().copied().map(PeerCandidate::from).collect(),
+            t(2),
+        );
         rt.block_on(Box::new(asked).run(resources.clone()));
         for peer in [peers[1], peers[0]] {
             let effect = Performance::record_block_delivery(
-                peer,
+                PeerCandidate::from(peer),
                 body,
                 BlockHeight::from(4),
                 point.slot(),
@@ -1665,7 +1677,7 @@ fn install_shares_one_worker_and_a_later_query_sees_the_write() {
     let other = Peer::for_test(4102);
     let asker = Peer::for_test(4103);
     rt.block_on(tracking.record_shared_peers(donor, vec![SocketAddr::from(other)], at));
-    let flags_response = rt.block_on(Box::new(Performance::share_flags(socket(&alice))).run(resources));
+    let flags_response = rt.block_on(Box::new(Performance::share_flags(alice.clone())).run(resources));
     let flags = *flags_response.cast::<Option<PeerShareFlags>>().expect("share flags");
     assert_eq!(
         flags,
@@ -1767,7 +1779,7 @@ fn uninteresting_marks_are_the_latest_per_peer_and_only_those_since_the_query() 
     let first = peers.generation();
     let view = peers.query_peer_view(0).expect("generation moved");
     assert_eq!(view.uninteresting.len(), 1);
-    assert_eq!(view.uninteresting[0].peer, socket(&alice));
+    assert_eq!(view.uninteresting[0].peer, alice);
     assert_eq!(view.uninteresting[0].conn_id, alice_id);
 
     peers.record_uninteresting(&alice, alice_id, observed(2, 0));
@@ -1783,8 +1795,8 @@ fn uninteresting_marks_are_the_latest_per_peer_and_only_those_since_the_query() 
     peers.record_uninteresting(&bob, bob_id, observed(3, 0));
     peers.record_connection_closed(&bob, bob_id, CloseReason::BearerEnded, observed(4, 0));
     let view = peers.query_peer_view(seen).expect("close moves the generation");
-    assert!(view.uninteresting.iter().all(|mark| mark.peer != socket(&bob)), "a closed bearer drops its mark");
-    assert!(view.uninteresting.iter().all(|mark| mark.peer != socket(&alice)));
+    assert!(view.uninteresting.iter().all(|mark| mark.peer != bob), "a closed bearer drops its mark");
+    assert!(view.uninteresting.iter().all(|mark| mark.peer != alice));
 }
 
 #[test]
@@ -1798,7 +1810,7 @@ fn an_idle_close_stays_visible_after_the_bearer_is_gone() {
     peers.record_connection_closed(&alice, alice_id, CloseReason::BearerEnded, observed(3, 0));
     let view = peers.query_peer_view(0).expect("the close moved the generation");
     assert!(view.connections.is_empty());
-    assert_eq!(view.idle_closes, vec![socket(&alice)]);
+    assert_eq!(view.idle_closes, vec![alice.clone()]);
     let seen = peers.generation();
     let again = peers.query_peer_view(seen);
     assert!(again.is_none(), "a later query does not repeat the idle close");
@@ -1932,7 +1944,7 @@ fn instrumented_worker_queue_wait() {
     let (header_tx, header_rx) = oneshot::channel();
     perf.submit(PerformanceOp::Peer(PeerOp::RecordHeaderAnnouncement {
         effect: RecordHeaderAnnouncementEffect {
-            peer: socket(&announcer),
+            peer: announcer.clone(),
             header: tip(1, 1),
             parent: None,
             at: t(2),
