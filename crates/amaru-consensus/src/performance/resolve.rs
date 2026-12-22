@@ -326,6 +326,25 @@ impl ExternalEffectAPI for QueryCandidateNamesEffect {
     }
 }
 
+/// Reload the system DNS client.
+///
+/// `true` means the new client is installed. `false` means the previous one
+/// was kept. A graph with no resolver installed returns `true` and does nothing.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RebuildResolverEffect;
+
+impl ExternalEffectAPI for RebuildResolverEffect {
+    type Response = bool;
+
+    fn run(self: Box<Self>, resources: Resources) -> BoxFuture<'static, Box<dyn SendData>> {
+        let Ok(resolver) = resources.get::<ResolverResource>() else {
+            return self.wrap_sync(true);
+        };
+        let resolver = resolver.clone();
+        self.wrap(move |_this| async move { resolver.rebuild().await })
+    }
+}
+
 async fn lookup(resources: &Resources, candidate: &PeerCandidate, origin: PeerSource) -> LookupResult {
     // Drop the resource-map guard before the lookup. Holding it across the
     // await would serialize every other resource.

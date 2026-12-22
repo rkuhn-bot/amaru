@@ -128,9 +128,9 @@ pub use peers::{
 };
 pub use resolve::{
     AlternativesSnapshot, CandidateNamesSnapshot, NoteResolveFailureEffect, NoteResolveSuccessEffect,
-    QueryAlternativesEffect, QueryCandidateNamesEffect, QueryResolveFailuresEffect, ResolveFailures,
-    ResolvePeerCandidate, ResolvePeerCandidateResult, RetainResolveFailuresEffect, install_peer_resolutions,
-    literal_socket,
+    QueryAlternativesEffect, QueryCandidateNamesEffect, QueryResolveFailuresEffect, RebuildResolverEffect,
+    ResolveFailures, ResolvePeerCandidate, ResolvePeerCandidateResult, RetainResolveFailuresEffect,
+    install_peer_resolutions, literal_socket,
 };
 #[cfg(any(test, feature = "test-utils"))]
 pub use resolve::{note_failed_until, record_resolution};

@@ -138,9 +138,25 @@ impl<C: MonoClock> HostGate<C> {
         }
     }
 
+    #[cfg(test)]
     pub(super) async fn resolve(&self, host: &str, port: u16, admit: ResolverAdmit) -> HostLookup {
+        self.resolve_within(host, port, admit, self.inner.deadline).await
+    }
+
+    pub(super) fn budget(&self) -> Duration {
+        self.inner.deadline
+    }
+
+    /// Like [`Self::resolve`], with this call's own time budget.
+    pub(super) async fn resolve_within(
+        &self,
+        host: &str,
+        port: u16,
+        admit: ResolverAdmit,
+        budget: Duration,
+    ) -> HostLookup {
         let key = format!("{host}:{port}");
-        let deadline = self.inner.clock.now() + self.inner.deadline;
+        let deadline = self.inner.clock.now() + budget;
         match self.begin(&key) {
             Began::Hit(lookup) => lookup,
             Began::Lead(flight) => self.lead(key, host, port, admit, flight, deadline).await,

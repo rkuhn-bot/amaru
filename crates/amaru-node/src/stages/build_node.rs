@@ -259,10 +259,11 @@ fn launch_node(config: Config, runtime: &Handle) -> Result<NodeRunning, NodeStar
     let (node_stages, pool) = build_node(&config, config.global_parameters(), meter, &mut stage_builder)?;
     let lifecycle = stage_builder.resources().take::<NodeLifecycle>()?;
     let sender = stage_builder.input(node_stages.mempool_stage());
+    let resolver_reload = stage_builder.input(&node_stages.resolver_reload);
     let tokio_running = stage_builder.run(runtime.clone());
     let (mempool, mempool_guard) =
         MempoolServices::new(&pool, sender, tokio_running.termination(), Arc::new(config.era_history().clone()));
-    Ok(NodeRunning { tokio_running, mempool, mempool_guard, lifecycle, listen_address })
+    Ok(NodeRunning { tokio_running, mempool, mempool_guard, lifecycle, listen_address, resolver_reload })
 }
 
 async fn await_readiness(running: NodeRunning, runtime: &Handle) -> Result<NodeRunning, NodeStartError> {
@@ -333,12 +334,34 @@ pub struct NodeRunning {
     mempool_guard: tokio_util::sync::DropGuard,
     lifecycle: NodeLifecycle,
     listen_address: SocketAddr,
+    resolver_reload: amaru_pure_stage::Sender<amaru_consensus::stages::resolver_reload::ResolverReloadMsg>,
+}
+
+/// Owned sender for a DNS client reload.
+///
+/// The process runtime holds this. The signal handler does not.
+pub struct ResolverReloadNotify {
+    sender: amaru_pure_stage::Sender<amaru_consensus::stages::resolver_reload::ResolverReloadMsg>,
+}
+
+impl ResolverReloadNotify {
+    pub async fn signal(&self) {
+        let _ = self.sender.send(amaru_consensus::stages::resolver_reload::ResolverReloadMsg::Sighup).await;
+    }
 }
 
 impl NodeRunning {
     /// Bound node-to-node address, including the assigned port when configured with port zero.
     pub fn listen_address(&self) -> SocketAddr {
         self.listen_address
+    }
+
+    /// Handle the runtime uses to ask for a DNS client reload.
+    ///
+    /// A signal handler does not call this. The runtime polls a flag and then
+    /// sends the message.
+    pub fn resolver_reload_notify(&self) -> ResolverReloadNotify {
+        ResolverReloadNotify { sender: self.resolver_reload.clone() }
     }
 
     /// Access the node's read-only and submission mempool services.
@@ -385,7 +408,7 @@ impl NodeRunning {
 
     /// Like [`Self::shutdown`], with an explicit ledger-worker wait budget.
     pub async fn shutdown_with_timeout(self, timeout: Duration) -> Result<ShutdownReport, ShutdownError> {
-        let Self { tokio_running, mempool, mempool_guard, lifecycle, listen_address: _ } = self;
+        let Self { tokio_running, mempool, mempool_guard, lifecycle, listen_address: _, resolver_reload: _ } = self;
         drop(mempool_guard);
         drop(mempool);
         let NodeLifecycle { ledger_thread, connections, performance } = lifecycle;
