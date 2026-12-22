@@ -272,7 +272,10 @@ pub fn build_injector_peer(
         ),
     );
     stage_graph
-        .preload(&dialer_stage, [DialerMsg::Dial { id: dialer::DialId::new(1), peer: Peer::try_from(injector)? }])
+        .preload(
+            &dialer_stage,
+            [DialerMsg::Dial { id: dialer::DialId::new(1), peer: Peer::try_from(injector)?, alternatives: Vec::new() }],
+        )
         .map_err(|_| anyhow::anyhow!("failed to preload injector peer dial"))?;
     Ok(stage_graph.run(tokio_handle))
 }
