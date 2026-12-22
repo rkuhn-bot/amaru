@@ -100,7 +100,7 @@ pub struct OutboundCandidateInput {
 pub enum OutboundScoreInput {
     /// Host or SRV name with no successful resolution yet.
     Unresolved,
-    /// First address of the latest resolution, with no performance row.
+    /// An address with no performance row.
     NoRow,
     /// Resolved address with a performance row.
     Observed {
@@ -110,6 +110,8 @@ pub enum OutboundScoreInput {
         half_life: Duration,
         never_connected: bool,
     },
+    /// Every address of a name. The weight is the best of them.
+    Best(Vec<OutboundScoreInput>),
 }
 
 struct OutboundWeight {
@@ -208,10 +210,20 @@ impl PeerPerformance {
     }
 
     fn score_input(&self, candidate: &PeerCandidate) -> OutboundScoreInput {
-        let Some(key) = self.score_key(candidate) else {
+        if candidate.as_peer().is_some() {
+            return self.address_score(candidate);
+        }
+        let peers = self.resolutions.as_ref().map(|table| table.alternatives(candidate)).unwrap_or_default();
+        if peers.is_empty() {
             return OutboundScoreInput::Unresolved;
-        };
-        let Some(state) = self.peers.get(&key) else {
+        }
+        OutboundScoreInput::Best(
+            peers.into_iter().map(|(_, peer)| self.address_score(&PeerCandidate::from(peer))).collect(),
+        )
+    }
+
+    fn address_score(&self, candidate: &PeerCandidate) -> OutboundScoreInput {
+        let Some(state) = self.peers.get(candidate) else {
             return OutboundScoreInput::NoRow;
         };
         // Fresh / unknown to Performance: no successful handshake yet and no scores
@@ -222,17 +234,9 @@ impl PeerPerformance {
             scores: state.scores.clone(),
             malus: state.malus,
             malus_as_of: state.malus_as_of,
-            half_life: self.half_life_for(&key),
+            half_life: self.half_life_for(candidate),
             never_connected,
         }
-    }
-
-    /// A socket scores its own row. A name scores the first address of its latest resolution.
-    fn score_key(&self, candidate: &PeerCandidate) -> Option<PeerCandidate> {
-        if candidate.as_peer().is_some() {
-            return Some(candidate.clone());
-        }
-        self.latest_resolved_peer(candidate).map(PeerCandidate::from)
     }
 }
 
@@ -318,6 +322,13 @@ fn take_from_source(
 fn outbound_weight(input: &OutboundScoreInput, now: Instant) -> (f64, f64) {
     let score = match input {
         OutboundScoreInput::Unresolved | OutboundScoreInput::NoRow => NEVER_CONNECTED_BONUS,
+        OutboundScoreInput::Best(inputs) => {
+            return inputs
+                .iter()
+                .map(|input| outbound_weight(input, now))
+                .max_by(|left, right| left.0.total_cmp(&right.0))
+                .unwrap_or((NEVER_CONNECTED_BONUS, outbound_sampling_weight(NEVER_CONNECTED_BONUS)));
+        }
         OutboundScoreInput::Observed { scores, malus, malus_as_of, half_life, never_connected } => {
             let malus = malus_at(*malus, *malus_as_of, now, *half_life);
             let mut score = outbound_goodness(Some(scores)) - OUTBOUND_MALUS_LAMBDA * malus;
@@ -328,4 +339,31 @@ fn outbound_weight(input: &OutboundScoreInput, now: Instant) -> (f64, f64) {
         }
     };
     (score, outbound_sampling_weight(score))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn observed(response: Duration) -> OutboundScoreInput {
+        OutboundScoreInput::Observed {
+            scores: PeerScores { block_response_ewma: Some(response), ..PeerScores::default() },
+            malus: 0.0,
+            malus_as_of: None,
+            half_life: Duration::from_secs(60),
+            never_connected: false,
+        }
+    }
+
+    #[test]
+    fn a_name_scores_as_its_best_address() {
+        let now = Instant::at_offset(Duration::from_secs(10), Duration::ZERO);
+        let good = observed(Duration::from_millis(10));
+        let bad = observed(Duration::from_secs(10));
+        let (best, _) = outbound_weight(&OutboundScoreInput::Best(vec![bad.clone(), good.clone()]), now);
+        let (good_score, _) = outbound_weight(&good, now);
+        let (bad_score, _) = outbound_weight(&bad, now);
+        assert_eq!(best, good_score);
+        assert!(best > bad_score);
+    }
 }
