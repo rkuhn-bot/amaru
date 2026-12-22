@@ -19,6 +19,12 @@
 //! currently list that address. An empty resolution does not clear a previous
 //! success: lookup failure and an empty answer are not distinguished.
 //!
+//! Each candidate also stores when it last resolved and, after a failure, the
+//! instant until which selection leaves it alone. Those fields sit beside the
+//! address list. A success does not clear a failure, and neither field changes
+//! the alternatives. Expired failures are dropped by
+//! [`ResolutionsWriter::retain_failures`].
+//!
 //! [`ResolutionsWriter`] updates one table. The installed writer is held where
 //! only the resolve effect can name it. [`PeerResolutions`] is the read side
 //! installed in the resource map. Stage transitions do not take that handle;
@@ -28,15 +34,57 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     sync::Arc,
+    time::Duration,
 };
 
 use amaru_kernel::{Peer, PeerCandidate};
 use parking_lot::Mutex;
 
+/// Simulation instant stored as the two durations the stage clock serializes.
+///
+/// `elapsed` is time since the simulation epoch. `epoch_offset` is the
+/// configured global epoch offset. [`is_after`](Self::is_after) compares
+/// `elapsed + epoch_offset`, which is that clock's order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct ResolutionTime {
+    elapsed: Duration,
+    epoch_offset: Duration,
+}
+
+impl ResolutionTime {
+    pub fn new(elapsed: Duration, epoch_offset: Duration) -> Self {
+        Self { elapsed, epoch_offset }
+    }
+
+    pub fn elapsed(self) -> Duration {
+        self.elapsed
+    }
+
+    pub fn epoch_offset(self) -> Duration {
+        self.epoch_offset
+    }
+
+    fn position(self) -> Duration {
+        self.elapsed + self.epoch_offset
+    }
+
+    /// Whether this instant is strictly later than `earlier`.
+    pub fn is_after(self, earlier: Self) -> bool {
+        self.position() > earlier.position()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct EntryState {
+    resolved_at: Option<ResolutionTime>,
+    failed_until: Option<ResolutionTime>,
+}
+
 #[derive(Debug, Default)]
 struct Table {
     forward: BTreeMap<PeerCandidate, Vec<(u16, Peer)>>,
     inverse: BTreeMap<Peer, BTreeSet<PeerCandidate>>,
+    entries: BTreeMap<PeerCandidate, EntryState>,
 }
 
 impl Table {
@@ -65,6 +113,34 @@ impl Table {
         for peer in new_peers.difference(&old_peers) {
             self.inverse.entry(*peer).or_default().insert(candidate.clone());
         }
+    }
+
+    fn note_resolved(&mut self, candidate: PeerCandidate, at: ResolutionTime) {
+        self.entries.entry(candidate).or_default().resolved_at = Some(at);
+    }
+
+    fn note_failed(&mut self, candidate: PeerCandidate, until: ResolutionTime) {
+        self.entries.entry(candidate).or_default().failed_until = Some(until);
+    }
+
+    fn retain_failures(&mut self, now: ResolutionTime) {
+        self.entries.retain(|_, entry| {
+            if entry.failed_until.is_some_and(|until| !until.is_after(now)) {
+                entry.failed_until = None;
+            }
+            entry.resolved_at.is_some() || entry.failed_until.is_some()
+        });
+    }
+
+    fn failures(&self) -> BTreeMap<PeerCandidate, ResolutionTime> {
+        self.entries
+            .iter()
+            .filter_map(|(candidate, entry)| entry.failed_until.map(|until| (candidate.clone(), until)))
+            .collect()
+    }
+
+    fn resolved_at(&self, candidate: &PeerCandidate) -> Option<ResolutionTime> {
+        self.entries.get(candidate).and_then(|entry| entry.resolved_at)
     }
 }
 
@@ -104,6 +180,19 @@ impl PeerResolutions {
     pub fn names_of(&self, peer: &Peer) -> BTreeSet<PeerCandidate> {
         self.table.lock().inverse.get(peer).cloned().unwrap_or_default()
     }
+
+    /// Failure deadlines still stored, including ones that have already expired.
+    ///
+    /// An expired deadline stays until [`ResolutionsWriter::retain_failures`].
+    /// Until that call, it is still a reason for a selection round to run.
+    pub fn failures(&self) -> BTreeMap<PeerCandidate, ResolutionTime> {
+        self.table.lock().failures()
+    }
+
+    /// When `candidate` last resolved, if a success has been recorded.
+    pub fn resolved_at(&self, candidate: &PeerCandidate) -> Option<ResolutionTime> {
+        self.table.lock().resolved_at(candidate)
+    }
 }
 
 impl ResolutionsWriter {
@@ -115,15 +204,37 @@ impl ResolutionsWriter {
     pub fn record(&self, candidate: PeerCandidate, alternatives: Vec<(u16, Peer)>) {
         self.table.lock().record(candidate, alternatives);
     }
+
+    /// Remember that `candidate` resolved at `at`.
+    ///
+    /// The address list is left as it is. A stored failure deadline is also
+    /// left as it is: selection drops that deadline when it expires.
+    pub fn note_resolved(&self, candidate: PeerCandidate, at: ResolutionTime) {
+        self.table.lock().note_resolved(candidate, at);
+    }
+
+    /// Remember that `candidate` stays out of selection until `until`.
+    ///
+    /// The address list is left as it is, including a previous success.
+    pub fn note_failed(&self, candidate: PeerCandidate, until: ResolutionTime) {
+        self.table.lock().note_failed(candidate, until);
+    }
+
+    /// Drop failure deadlines that are at or before `now`.
+    ///
+    /// A resolved-at timestamp on the same candidate stays.
+    pub fn retain_failures(&self, now: ResolutionTime) {
+        self.table.lock().retain_failures(now);
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::BTreeSet;
+    use std::{collections::BTreeSet, time::Duration};
 
     use amaru_kernel::{DnsName, Peer, PeerCandidate};
 
-    use super::{PeerResolutions, ResolutionsWriter};
+    use super::{PeerResolutions, ResolutionTime, ResolutionsWriter};
 
     fn host(name: &str, port: u16) -> PeerCandidate {
         PeerCandidate::host(DnsName::new(name).unwrap(), port)
@@ -187,5 +298,44 @@ mod tests {
 
         assert_eq!(reader.alternatives(&relay), vec![(0, peer), (0, peer)]);
         assert_eq!(reader.names_of(&peer), BTreeSet::from([relay]));
+    }
+
+    #[test]
+    fn failure_stays_until_it_expires_and_does_not_clear_alternatives() {
+        let (writer, reader) = PeerResolutions::new();
+        let relay = host("relay.example", 3001);
+        let peer = Peer::for_test(4001);
+        let now = ResolutionTime::new(Duration::from_secs(10), Duration::from_secs(5));
+        let until = ResolutionTime::new(Duration::from_secs(40), Duration::from_secs(5));
+
+        writer.record(relay.clone(), vec![(0, peer)]);
+        writer.note_failed(relay.clone(), until);
+        writer.record(relay.clone(), Vec::new());
+        writer.note_resolved(relay.clone(), now);
+
+        assert_eq!(reader.alternatives(&relay), vec![(0, peer)]);
+        assert_eq!(reader.failures().get(&relay).copied(), Some(until));
+        assert_eq!(reader.resolved_at(&relay), Some(now));
+
+        writer.retain_failures(now);
+        assert_eq!(reader.failures().get(&relay).copied(), Some(until));
+
+        writer.retain_failures(until);
+        assert!(reader.failures().is_empty());
+        assert_eq!(reader.resolved_at(&relay), Some(now));
+        assert_eq!(reader.alternatives(&relay), vec![(0, peer)]);
+    }
+
+    #[test]
+    fn retain_compares_elapsed_plus_epoch_offset() {
+        let (writer, reader) = PeerResolutions::new();
+        let relay = host("relay.example", 3001);
+        let stored = ResolutionTime::new(Duration::from_secs(50), Duration::ZERO);
+        let now = ResolutionTime::new(Duration::ZERO, Duration::from_secs(60));
+
+        writer.note_failed(relay.clone(), stored);
+        assert!(!stored.is_after(now));
+        writer.retain_failures(now);
+        assert!(reader.failures().is_empty());
     }
 }
