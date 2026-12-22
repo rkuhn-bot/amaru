@@ -137,8 +137,6 @@ pub struct Model {
     pub peers: BTreeMap<String, PeerState>,
     /// Connection ids already closed, so a late span does not recreate the row.
     closed_connections: BTreeSet<String>,
-    /// `peer.resolved` cache: dial address → bootstrap name (omitted when the candidate was already a Peer).
-    resolved_candidates: BTreeMap<String, String>,
     pub logs: LogBuffer,
     text_filter: Option<regex::Regex>,
     highlight: Option<regex::Regex>,
@@ -210,7 +208,6 @@ impl Model {
             rewards_ready: false,
             peers: BTreeMap::default(),
             closed_connections: BTreeSet::default(),
-            resolved_candidates: BTreeMap::default(),
             logs: LogBuffer::new(config.log_retention_bytes),
             text_filter: None,
             highlight: None,
@@ -557,10 +554,13 @@ mod tests {
             protocols::manager::peer::LOCAL_USE_APPLIED::FIELD_LOCAL_USE => "diffusion",
         )));
 
-        // The later connection is the same socket with no distinct bootstrap name, so it
-        // replaces connection 4. Its row must not inherit that connection's direction or use.
-        assert!(!model.peers.contains_key("4"));
-        assert!(model.closed_connections.contains("4"));
+        // The later span has no candidate, so connection 4 stays. The new row does not
+        // inherit that connection's direction or remote use.
+        let earlier = model.peers.get("4").expect("connection 4");
+        assert!(earlier.inbound);
+        assert_eq!(earlier.local_use, PeerUse::Maintenance);
+        assert_eq!(earlier.remote_use, PeerUse::Diffusion);
+        assert!(!model.closed_connections.contains("4"));
         let other = model.peers.get("9").expect("connection 9");
         assert_eq!(other.local_use, PeerUse::Diffusion);
         assert_eq!(other.remote_use, PeerUse::None);
@@ -623,11 +623,12 @@ mod tests {
             protocols::peer_selection::peer::CONNECTED::FIELD_LOCAL_USE => "none",
         )));
 
-        // Adopting the later bearer retires connection 4 and must not take its remote use.
+        // The later connection has not been named, so it does not retire connection 4 and does not
+        // take that connection's remote use.
         let adopted = model.peers.get("9").expect("adopted connection");
         assert_eq!(adopted.remote_use, PeerUse::None);
-        assert!(!model.peers.contains_key("4"));
-        assert!(model.closed_connections.contains("4"));
+        assert_eq!(model.peers.get("4").expect("earlier connection").remote_use, PeerUse::Diffusion);
+        assert!(!model.closed_connections.contains("4"));
     }
 
     #[test]
@@ -696,26 +697,26 @@ mod tests {
         use crate::model::peer_state::PeerState;
 
         let mut model = Model::new(Config::default(), fixture_startup_context());
-        model.handle_message(Message::Telemetry(telemetry!(
-            protocols::peer_selection::peer::RESOLVED,
-            protocols::peer_selection::peer::RESOLVED::FIELD_CANDIDATE => "relay.example:3001",
-            protocols::peer_selection::peer::RESOLVED::FIELD_ORIGIN => "snapshot",
-            protocols::peer_selection::peer::RESOLVED::FIELD_PEER => "10.9.9.9:3001",
-        )));
         model.peers.insert("7".into(), PeerState::new("10.9.9.9:3001".into(), Instant::now()));
         model.peers.insert("8".into(), PeerState::new("10.8.8.8:3001".into(), Instant::now()));
 
         model.handle_message(Message::Telemetry(telemetry!(
-            protocols::manager::peer::LOCAL_USE_APPLIED,
-            protocols::manager::peer::LOCAL_USE_APPLIED::FIELD_PEER => "10.9.9.9:3001",
-            protocols::manager::peer::LOCAL_USE_APPLIED::FIELD_CONN_ID => 4u64,
-            protocols::manager::peer::LOCAL_USE_APPLIED::FIELD_LOCAL_USE => "diffusion",
+            protocols::peer_selection::peer::CONNECTED,
+            protocols::peer_selection::peer::CONNECTED::FIELD_PEER => "10.9.9.9:3001",
+            protocols::peer_selection::peer::CONNECTED::FIELD_CANDIDATE => "relay.example:3001",
+            protocols::peer_selection::peer::CONNECTED::FIELD_CONN_ID => 4u64,
+            protocols::peer_selection::peer::CONNECTED::FIELD_DIRECTION => "Outbound",
+            protocols::peer_selection::peer::CONNECTED::FIELD_FULL_DUPLEX => false,
+            protocols::peer_selection::peer::CONNECTED::FIELD_LOCAL_USE => "diffusion",
         )));
         model.handle_message(Message::Telemetry(telemetry!(
-            protocols::manager::peer::LOCAL_USE_APPLIED,
-            protocols::manager::peer::LOCAL_USE_APPLIED::FIELD_PEER => "10.9.9.9:3001",
-            protocols::manager::peer::LOCAL_USE_APPLIED::FIELD_CONN_ID => 5u64,
-            protocols::manager::peer::LOCAL_USE_APPLIED::FIELD_LOCAL_USE => "diffusion",
+            protocols::peer_selection::peer::CONNECTED,
+            protocols::peer_selection::peer::CONNECTED::FIELD_PEER => "10.9.9.9:3001",
+            protocols::peer_selection::peer::CONNECTED::FIELD_CANDIDATE => "relay.example:3001",
+            protocols::peer_selection::peer::CONNECTED::FIELD_CONN_ID => 5u64,
+            protocols::peer_selection::peer::CONNECTED::FIELD_DIRECTION => "Outbound",
+            protocols::peer_selection::peer::CONNECTED::FIELD_FULL_DUPLEX => false,
+            protocols::peer_selection::peer::CONNECTED::FIELD_LOCAL_USE => "diffusion",
         )));
 
         assert!(!model.peers.contains_key("4"));
@@ -734,17 +735,12 @@ mod tests {
     }
 
     #[test]
-    fn a_second_bootstrap_name_for_the_same_socket_keeps_the_existing_row() {
+    fn two_names_on_one_socket_keep_their_own_rows() {
         let mut model = Model::new(Config::default(), fixture_startup_context());
-        model.handle_message(Message::Telemetry(telemetry!(
-            protocols::peer_selection::peer::RESOLVED,
-            protocols::peer_selection::peer::RESOLVED::FIELD_CANDIDATE => "relay-a.example:3001",
-            protocols::peer_selection::peer::RESOLVED::FIELD_ORIGIN => "static",
-            protocols::peer_selection::peer::RESOLVED::FIELD_PEER => "10.1.1.1:3001",
-        )));
         model.handle_message(Message::Telemetry(telemetry!(
             protocols::peer_selection::peer::CONNECTED,
             protocols::peer_selection::peer::CONNECTED::FIELD_PEER => "10.1.1.1:3001",
+            protocols::peer_selection::peer::CONNECTED::FIELD_CANDIDATE => "relay-a.example:3001",
             protocols::peer_selection::peer::CONNECTED::FIELD_CONN_ID => 4u64,
             protocols::peer_selection::peer::CONNECTED::FIELD_DIRECTION => "Outbound",
             protocols::peer_selection::peer::CONNECTED::FIELD_FULL_DUPLEX => true,
@@ -761,10 +757,13 @@ mod tests {
         assert_eq!(first.candidate_label(), Some("relay-a.example:3001"));
 
         model.handle_message(Message::Telemetry(telemetry!(
-            protocols::manager::peer::LOCAL_USE_APPLIED,
-            protocols::manager::peer::LOCAL_USE_APPLIED::FIELD_PEER => "10.1.1.1:3001",
-            protocols::manager::peer::LOCAL_USE_APPLIED::FIELD_CONN_ID => 5u64,
-            protocols::manager::peer::LOCAL_USE_APPLIED::FIELD_LOCAL_USE => "maintenance",
+            protocols::peer_selection::peer::CONNECTED,
+            protocols::peer_selection::peer::CONNECTED::FIELD_PEER => "10.1.1.1:3001",
+            protocols::peer_selection::peer::CONNECTED::FIELD_CANDIDATE => "relay-b.example:3001",
+            protocols::peer_selection::peer::CONNECTED::FIELD_CONN_ID => 5u64,
+            protocols::peer_selection::peer::CONNECTED::FIELD_DIRECTION => "Outbound",
+            protocols::peer_selection::peer::CONNECTED::FIELD_FULL_DUPLEX => true,
+            protocols::peer_selection::peer::CONNECTED::FIELD_LOCAL_USE => "maintenance",
         )));
 
         assert!(model.peers.contains_key("4"), "the first connection stays");
@@ -774,18 +773,64 @@ mod tests {
     }
 
     #[test]
-    fn caches_resolved_candidate_for_later_peer_row() {
+    fn two_unnamed_connections_stay_until_each_span_names_them() {
+        let mut model = Model::new(Config::default(), fixture_startup_context());
+        model.handle_message(Message::Telemetry(telemetry!(
+            protocols::manager::peer::LOCAL_USE_APPLIED,
+            protocols::manager::peer::LOCAL_USE_APPLIED::FIELD_PEER => "10.1.1.1:3001",
+            protocols::manager::peer::LOCAL_USE_APPLIED::FIELD_CONN_ID => 4u64,
+            protocols::manager::peer::LOCAL_USE_APPLIED::FIELD_LOCAL_USE => "diffusion",
+        )));
+        model.handle_message(Message::Telemetry(telemetry!(
+            protocols::manager::peer::LOCAL_USE_APPLIED,
+            protocols::manager::peer::LOCAL_USE_APPLIED::FIELD_PEER => "10.1.1.1:3001",
+            protocols::manager::peer::LOCAL_USE_APPLIED::FIELD_CONN_ID => 5u64,
+            protocols::manager::peer::LOCAL_USE_APPLIED::FIELD_LOCAL_USE => "diffusion",
+        )));
+
+        assert!(model.peers.contains_key("4"));
+        assert!(model.peers.contains_key("5"));
+        assert!(!model.closed_connections.contains("4"));
+
+        model.handle_message(Message::Telemetry(telemetry!(
+            protocols::peer_selection::peer::CONNECTED,
+            protocols::peer_selection::peer::CONNECTED::FIELD_PEER => "10.1.1.1:3001",
+            protocols::peer_selection::peer::CONNECTED::FIELD_CANDIDATE => "relay-a.example:3001",
+            protocols::peer_selection::peer::CONNECTED::FIELD_CONN_ID => 4u64,
+            protocols::peer_selection::peer::CONNECTED::FIELD_DIRECTION => "Outbound",
+            protocols::peer_selection::peer::CONNECTED::FIELD_FULL_DUPLEX => true,
+            protocols::peer_selection::peer::CONNECTED::FIELD_LOCAL_USE => "diffusion",
+        )));
+        model.handle_message(Message::Telemetry(telemetry!(
+            protocols::peer_selection::peer::CONNECTED,
+            protocols::peer_selection::peer::CONNECTED::FIELD_PEER => "10.1.1.1:3001",
+            protocols::peer_selection::peer::CONNECTED::FIELD_CANDIDATE => "relay-b.example:3001",
+            protocols::peer_selection::peer::CONNECTED::FIELD_CONN_ID => 5u64,
+            protocols::peer_selection::peer::CONNECTED::FIELD_DIRECTION => "Outbound",
+            protocols::peer_selection::peer::CONNECTED::FIELD_FULL_DUPLEX => true,
+            protocols::peer_selection::peer::CONNECTED::FIELD_LOCAL_USE => "diffusion",
+        )));
+
+        assert!(!model.closed_connections.contains("4"));
+        assert!(!model.closed_connections.contains("5"));
+        assert_eq!(model.peers.get("4").and_then(|peer| peer.candidate_label()), Some("relay-a.example:3001"));
+        assert_eq!(model.peers.get("5").and_then(|peer| peer.candidate_label()), Some("relay-b.example:3001"));
+    }
+
+    #[test]
+    fn a_connection_span_carries_its_own_candidate() {
         let mut model = Model::new(Config::default(), fixture_startup_context());
 
         model.handle_message(Message::Telemetry(telemetry!(
             protocols::peer_selection::peer::RESOLVED,
-            protocols::peer_selection::peer::RESOLVED::FIELD_CANDIDATE => "relay.example:3001",
+            protocols::peer_selection::peer::RESOLVED::FIELD_CANDIDATE => "other.example:3001",
             protocols::peer_selection::peer::RESOLVED::FIELD_ORIGIN => "static",
             protocols::peer_selection::peer::RESOLVED::FIELD_PEER => "10.9.9.9:3001",
         )));
         model.handle_message(Message::Telemetry(telemetry!(
             protocols::peer_selection::peer::CONNECTED,
             protocols::peer_selection::peer::CONNECTED::FIELD_PEER => "10.9.9.9:3001",
+            protocols::peer_selection::peer::CONNECTED::FIELD_CANDIDATE => "relay.example:3001",
             protocols::peer_selection::peer::CONNECTED::FIELD_CONN_ID => 1u64,
             protocols::peer_selection::peer::CONNECTED::FIELD_DIRECTION => "Outbound",
             protocols::peer_selection::peer::CONNECTED::FIELD_FULL_DUPLEX => false,
@@ -797,34 +842,32 @@ mod tests {
     }
 
     #[test]
-    fn resolved_socket_candidate_is_not_shown() {
+    fn a_socket_candidate_is_not_shown() {
         let mut model = Model::new(Config::default(), fixture_startup_context());
 
         model.handle_message(Message::Telemetry(telemetry!(
-            protocols::peer_selection::peer::RESOLVED,
-            protocols::peer_selection::peer::RESOLVED::FIELD_CANDIDATE => "10.9.9.9:3001",
-            protocols::peer_selection::peer::RESOLVED::FIELD_ORIGIN => "static",
-            protocols::peer_selection::peer::RESOLVED::FIELD_PEER => "10.9.9.9:3001",
-        )));
-        model.handle_message(Message::Telemetry(telemetry!(
-            protocols::keepalive::peer::ROUND_TRIP,
-            protocols::keepalive::peer::ROUND_TRIP::FIELD_PEER => "10.9.9.9:3001",
-            protocols::keepalive::peer::ROUND_TRIP::FIELD_CONN_ID => 3u64,
-            protocols::keepalive::peer::ROUND_TRIP::FIELD_ROUND_TRIP_MICROS => 1_000u64,
+            protocols::peer_selection::peer::CONNECTED,
+            protocols::peer_selection::peer::CONNECTED::FIELD_PEER => "10.9.9.9:3001",
+            protocols::peer_selection::peer::CONNECTED::FIELD_CANDIDATE => "10.0.0.1:3001",
+            protocols::peer_selection::peer::CONNECTED::FIELD_CONN_ID => 3u64,
+            protocols::peer_selection::peer::CONNECTED::FIELD_DIRECTION => "Outbound",
+            protocols::peer_selection::peer::CONNECTED::FIELD_FULL_DUPLEX => false,
+            protocols::peer_selection::peer::CONNECTED::FIELD_LOCAL_USE => "diffusion",
         )));
 
         let peer = model.peers.get("3").expect("peer must exist");
-        assert_eq!(peer.candidate, None);
+        assert_eq!(peer.candidate.as_deref(), Some("10.0.0.1:3001"));
         assert_eq!(peer.candidate_label(), None);
     }
 
     #[test]
-    fn resolved_candidate_updates_an_existing_peer_row() {
+    fn a_later_resolve_does_not_relabel_the_connection() {
         let mut model = Model::new(Config::default(), fixture_startup_context());
 
         model.handle_message(Message::Telemetry(telemetry!(
             protocols::peer_selection::peer::CONNECTED,
             protocols::peer_selection::peer::CONNECTED::FIELD_PEER => "10.8.8.8:6000",
+            protocols::peer_selection::peer::CONNECTED::FIELD_CANDIDATE => "pool.example",
             protocols::peer_selection::peer::CONNECTED::FIELD_CONN_ID => 1u64,
             protocols::peer_selection::peer::CONNECTED::FIELD_DIRECTION => "Outbound",
             protocols::peer_selection::peer::CONNECTED::FIELD_FULL_DUPLEX => false,
@@ -832,7 +875,7 @@ mod tests {
         )));
         model.handle_message(Message::Telemetry(telemetry!(
             protocols::peer_selection::peer::RESOLVED,
-            protocols::peer_selection::peer::RESOLVED::FIELD_CANDIDATE => "pool.example",
+            protocols::peer_selection::peer::RESOLVED::FIELD_CANDIDATE => "other.example",
             protocols::peer_selection::peer::RESOLVED::FIELD_ORIGIN => "snapshot",
             protocols::peer_selection::peer::RESOLVED::FIELD_PEER => "10.8.8.8:6000",
         )));
@@ -842,7 +885,7 @@ mod tests {
     }
 
     #[test]
-    fn resolved_cache_survives_peer_prune() {
+    fn a_pruned_connection_does_not_leave_its_name_for_the_next_one() {
         let mut model = Model::new(
             Config { peer_inactivity_timeout: Duration::from_secs(30), ..Config::default() },
             fixture_startup_context(),
@@ -852,15 +895,9 @@ mod tests {
 
         model.handle_message(Message::Telemetry(telemetry_at!(
             first,
-            protocols::peer_selection::peer::RESOLVED,
-            protocols::peer_selection::peer::RESOLVED::FIELD_CANDIDATE => "relay.example:3001",
-            protocols::peer_selection::peer::RESOLVED::FIELD_ORIGIN => "static",
-            protocols::peer_selection::peer::RESOLVED::FIELD_PEER => "10.9.9.9:3001",
-        )));
-        model.handle_message(Message::Telemetry(telemetry_at!(
-            first,
             protocols::peer_selection::peer::CONNECTED,
             protocols::peer_selection::peer::CONNECTED::FIELD_PEER => "10.9.9.9:3001",
+            protocols::peer_selection::peer::CONNECTED::FIELD_CANDIDATE => "relay.example:3001",
             protocols::peer_selection::peer::CONNECTED::FIELD_CONN_ID => 1u64,
             protocols::peer_selection::peer::CONNECTED::FIELD_DIRECTION => "Outbound",
             protocols::peer_selection::peer::CONNECTED::FIELD_FULL_DUPLEX => false,
@@ -883,7 +920,7 @@ mod tests {
         )));
 
         let peer = model.peers.get("2").expect("peer must exist");
-        assert_eq!(peer.candidate_label(), Some("relay.example:3001"));
+        assert_eq!(peer.candidate_label(), None);
     }
 
     #[test]
