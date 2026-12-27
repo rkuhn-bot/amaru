@@ -82,7 +82,7 @@ pub(crate) const REMOTE_COLD_DWELL: Duration = Duration::from_secs(30);
 const DIAL_LOST_GRACE: Duration = Duration::from_secs(8);
 /// Lost-dial deadline before [`DIAL_LOST_GRACE`]. Same length as
 /// [`amaru_protocols::dialer::DEFAULT_CONNECTION_TIMEOUT`].
-const DEFAULT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 
 fn churn_interval(seed: [u8; 32]) -> Duration {
     let mut bytes = [0u8; 8];

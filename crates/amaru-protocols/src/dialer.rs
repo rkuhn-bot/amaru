@@ -42,7 +42,7 @@ use crate::{
 pub const DEFAULT_PARALLEL_CONNECTION: usize = 10;
 
 /// How long one outbound TCP connect may run before it fails.
-pub const DEFAULT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(2);
+pub const DEFAULT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Messages handled by the dialer stage.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
