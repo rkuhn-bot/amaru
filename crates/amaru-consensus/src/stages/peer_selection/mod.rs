@@ -600,9 +600,9 @@ impl PeerSelection {
     }
 
     /// The intent is gone and Cancel has been sent. Keep the addresses until the dialer
-    /// reports. The hold-off that wakes the next round is as long as a connect, so a
-    /// worker that started as the cancel was sent is still connecting when that round
-    /// dials. The backstop waits out the hold-off and one more connect timeout.
+    /// reports. The next round wakes after the hold-off, while a connect that started
+    /// as the cancel was sent may still be running. The backstop waits out the hold-off
+    /// and one more connect timeout.
     fn defer_claim_release(&mut self, id: amaru_protocols::dialer::DialId, now: Instant) {
         if self.dial_addresses.contains_key(&id) {
             self.dial_release_after.insert(id, now + DIAL_HOLDOFF + self.connection_timeout);

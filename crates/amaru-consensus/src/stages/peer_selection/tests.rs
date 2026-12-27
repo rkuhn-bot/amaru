@@ -1520,7 +1520,7 @@ fn a_lost_dial_keeps_its_address_through_the_holdoff_wake() {
     prep.state.dial_addresses.insert(id, BTreeSet::from([head, busy]));
 
     let (mut running, _guards, _logs) = setup(&prep, PeerSelectionMsg::Tick);
-    drive_until(&mut running, sim_t0() + DIAL_HOLDOFF);
+    drive_until(&mut running, since + prep.state.dial_lost_after() + DIAL_HOLDOFF);
 
     let dials: Vec<_> =
         dialer_sends(&running).into_iter().filter(|msg| matches!(msg, DialerMsg::Dial { .. })).collect();
