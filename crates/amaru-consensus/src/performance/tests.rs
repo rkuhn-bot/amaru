@@ -2225,7 +2225,7 @@ fn churn_ranks_the_dial_candidate_not_the_live_socket() {
     let socket_peer = Peer::for_test(3001);
     let socket_key = PeerCandidate::from(socket_peer);
     let mut peers = PeerPerformance::new();
-    peers.note_dial(crate::performance::PeerSource::Static, &host, socket_peer, t(0));
+    peers.note_dial(crate::performance::PeerSource::Static, &host, socket_peer, &[], t(0));
     let at = observed(1, 0);
     let (id, _) = conn_ids();
     peers.record_connection_established(
@@ -2355,6 +2355,23 @@ fn an_alternative_address_scores_the_dial_candidate() {
     peers.record_header_announcement(&alternative_key, tip(1, 1), None, t(1));
     assert!(peers.peer_covers_fragment(&host, &[hash(1)]));
     assert!(!peers.peer_covers_fragment(&alternative_key, &[hash(1)]));
+}
+
+#[test]
+fn a_whole_dial_failure_lands_on_the_dial_candidate() {
+    let host = PeerCandidate::host("relay.example".parse().unwrap(), 3001);
+    let head = Peer::for_test(3001);
+    let alternative = Peer::for_test(3002);
+    let head_key = PeerCandidate::from(head);
+    let alternative_key = PeerCandidate::from(alternative);
+    let mut peers = PeerPerformance::new();
+    peers.note_dial(crate::performance::PeerSource::Static, &host, head, &[alternative], t(0));
+    let at = observed(1, 0);
+    peers.record_connect_failed(&PeerCandidate::from(head), at);
+
+    assert_eq!(peers.share_flags(&host).map(|flags| flags.failure_count), Some(1));
+    assert!(peers.share_flags(&head_key).is_none());
+    assert!(peers.share_flags(&alternative_key).is_none());
 }
 
 #[test]

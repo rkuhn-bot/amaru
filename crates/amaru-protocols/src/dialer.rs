@@ -264,7 +264,7 @@ impl Dialer {
             (Err(err), true, false) => {
                 info!(protocols::manager::peer::CONNECT_FAILED, peer, error = err.to_string());
                 self.dials.remove(&head);
-                record_connect_failed(eff, peer).await;
+                record_connect_failed(eff, head).await;
                 self.report(DialReport::Failed { id }, eff).await;
             }
             (Err(_), false, _) => {
@@ -690,7 +690,7 @@ mod tests {
 
         assert!(rx.drain().next().is_none());
         let failed: Vec<_> = recorder.connect_failures().into_iter().map(|(peer, _)| peer).collect();
-        assert_eq!(failed, vec![second]);
+        assert_eq!(failed, vec![first]);
         let state = running.get_state(&dialer).expect("dialer idle");
         assert!(state.dials.is_empty());
     }
