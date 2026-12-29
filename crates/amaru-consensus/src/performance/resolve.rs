@@ -38,36 +38,15 @@ struct ResolutionsWriterResource {
     writer: ResolutionsWriter,
 }
 
-/// Install the mapping the performance worker already reads, or a fresh table
-/// when that worker does not share one.
+/// Install a fresh resolutions table and return its reader.
 ///
 /// The reader is [`PeerResolutions`]. The writer is private to this module.
-/// A worker started with its pools shares one table, and a later call leaves
-/// that table in place. A worker built from an existing map, or no worker at
-/// all, gets a private table, and a later call replaces both halves.
-pub fn install_peer_resolutions(resources: &Resources) {
-    let claim = {
-        let Ok(performance) = resources.get::<crate::performance::ResourcePerformance>() else {
-            install_private_resolutions(resources);
-            return;
-        };
-        performance.claim_resolutions()
-    };
-    match claim {
-        crate::performance::ResolutionsClaim::Shared { writer, reader } => {
-            resources.put::<PeerResolutions>(reader);
-            resources.put(ResolutionsWriterResource { writer });
-        }
-        #[cfg(test)]
-        crate::performance::ResolutionsClaim::Private => install_private_resolutions(resources),
-        crate::performance::ResolutionsClaim::Installed => {}
-    }
-}
-
-fn install_private_resolutions(resources: &Resources) {
+/// The caller passes the reader to the performance worker that scores names.
+pub fn install_peer_resolutions(resources: &Resources) -> PeerResolutions {
     let (writer, reader) = PeerResolutions::new();
-    resources.put::<PeerResolutions>(reader);
+    resources.put::<PeerResolutions>(reader.clone());
     resources.put(ResolutionsWriterResource { writer });
+    reader
 }
 
 /// Ordered alternatives copied out for one candidate.
@@ -242,6 +221,10 @@ mod tests {
         *sent.cast::<E::Response>().unwrap()
     }
 
+    fn install_test_resolutions(resources: &Resources) -> PeerResolutions {
+        install_peer_resolutions(resources)
+    }
+
     struct Scripted {
         answers: Mutex<VecDeque<Vec<(u16, Peer)>>>,
         seen: Mutex<Vec<Vec<(u16, Peer)>>>,
@@ -260,7 +243,7 @@ mod tests {
     fn write_finishes_before_the_effect_returns() {
         let rt = runtime();
         let resources = Resources::default();
-        install_peer_resolutions(&resources);
+        install_test_resolutions(&resources);
         let table = resources.get::<PeerResolutions>().unwrap().clone();
         let candidate = host();
         let first = Peer::for_test(4001);
@@ -293,7 +276,7 @@ mod tests {
     fn empty_resolution_keeps_the_previous_alternatives() {
         let rt = runtime();
         let resources = Resources::default();
-        install_peer_resolutions(&resources);
+        install_test_resolutions(&resources);
         let table = resources.get::<PeerResolutions>().unwrap().clone();
         let candidate = host();
         let peer = Peer::for_test(4001);
@@ -330,7 +313,7 @@ mod tests {
     fn socket_candidate_is_its_own_alternative() {
         let rt = runtime();
         let resources = Resources::default();
-        install_peer_resolutions(&resources);
+        install_test_resolutions(&resources);
         let peer = Peer::for_test(4001);
         let candidate = PeerCandidate::from(peer);
 
@@ -373,14 +356,15 @@ mod tests {
     fn the_worker_reads_the_table_the_resolve_effect_writes() {
         let rt = runtime();
         let resources = Resources::default();
+        let reader = install_test_resolutions(&resources);
         let performance = crate::performance::Performance::with_peer_sources(
             BTreeSet::new(),
             BTreeSet::new(),
             BTreeSet::new(),
             crate::performance::PeerMix::default(),
             Default::default(),
+            reader.clone(),
         );
-        let reader = performance.peer_resolutions();
         let _join = performance.install(&resources);
         let candidate = host();
         let peer = Peer::for_test(4001);
@@ -395,9 +379,6 @@ mod tests {
         );
 
         assert_eq!(result.peer, Some(peer));
-        assert_eq!(reader.alternatives(&candidate), vec![(0, peer)]);
-        assert_eq!(resources.get::<PeerResolutions>().unwrap().alternatives(&candidate), vec![(0, peer)]);
-        install_peer_resolutions(&resources);
         assert_eq!(reader.alternatives(&candidate), vec![(0, peer)]);
         assert_eq!(resources.get::<PeerResolutions>().unwrap().alternatives(&candidate), vec![(0, peer)]);
     }
@@ -419,7 +400,7 @@ mod tests {
         let mut network = SimulationBuilder::default()
             .with_trace_buffer(amaru_pure_stage::trace_buffer::TraceBuffer::new_shared(100, 1_000_000))
             .with_epoch_clock();
-        install_peer_resolutions(network.resources());
+        install_test_resolutions(network.resources());
         let mut alternatives = BTreeMap::new();
         alternatives.insert(candidate.clone(), vec![(10, second), (0, first)]);
         network.resources().put::<ResolverResource>(Arc::new(amaru_ouroboros::FakeResolver::new(alternatives)));

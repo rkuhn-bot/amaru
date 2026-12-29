@@ -111,7 +111,7 @@ use std::{
 use adoption::SyncAdoptionPace;
 use amaru_kernel::PeerCandidate;
 use amaru_observability::{error, warn};
-use amaru_ouroboros::{PeerResolutions, ResolutionsWriter};
+use amaru_ouroboros::PeerResolutions;
 pub use block_delay::BlockDelayWindow;
 pub use effects::*;
 pub use header::{ForkSwitchOutcome, HeaderLifecycleOutcome, HeaderPerformance, HeaderTelemetry};
@@ -297,10 +297,6 @@ pub struct Performance {
     worker: Arc<WorkerGuard>,
     /// Open header spans. The worker never touches this map.
     pub(crate) spans: Arc<Mutex<HeaderSpanBook>>,
-    /// Read side the worker scores from. Installed with the writer when this worker owns the table.
-    resolutions: PeerResolutions,
-    /// How [`install_peer_resolutions`](crate::performance::install_peer_resolutions) attaches the table.
-    resolutions_install: Arc<Mutex<ResolutionsInstall>>,
 }
 
 impl Clone for Performance {
@@ -311,31 +307,8 @@ impl Clone for Performance {
             last_queue_warn: Arc::clone(&self.last_queue_warn),
             worker: Arc::clone(&self.worker),
             spans: Arc::clone(&self.spans),
-            resolutions: self.resolutions.clone(),
-            resolutions_install: Arc::clone(&self.resolutions_install),
         }
     }
-}
-
-/// Whether this worker shares its resolutions table with the resolve effect.
-enum ResolutionsInstall {
-    /// The worker reads the resolutions handle stored on [`Performance`]. Hand the writer over once.
-    Shared(ResolutionsWriter),
-    /// This worker has no shared table. A private one may be installed, and replaced later.
-    #[cfg(test)]
-    Private,
-    /// The shared table is already installed. A later call must not replace it.
-    Installed,
-}
-
-pub(super) enum ResolutionsClaim {
-    Shared {
-        writer: ResolutionsWriter,
-        reader: PeerResolutions,
-    },
-    #[cfg(test)]
-    Private,
-    Installed,
 }
 
 impl fmt::Debug for Performance {
@@ -352,38 +325,37 @@ impl Performance {
     /// Dropping the last clone of this handle closes the op channel and joins the worker thread
     /// (after it drains remaining ops). Prefer that drop on a non-hot path (node teardown), not
     /// from a multi-thread Tokio worker task.
+    ///
+    /// This worker has no peer pools and no resolutions table.
     pub fn new() -> Self {
-        Self::with_peer_sources(
-            Default::default(),
-            Default::default(),
-            Default::default(),
-            PeerMix::default(),
-            BlockDelayWindow::default(),
-        )
+        Self::start(PeerPerformance::new(), BlockDelayWindow::default())
     }
 
     /// Start the worker with outbound candidate sources and mix.
     ///
     /// This is the **only** place static/snapshot/ledger pools and the peer-mix formula are set;
     /// there is no live reconfiguration effect. Pools are [`PeerCandidate`]s; Host/SRV names are
-    /// resolved on demand each time they are selected. The worker scores a name from the
-    /// resolutions table installed with this handle.
+    /// resolved on demand each time they are selected. The worker scores a name from
+    /// `resolutions`, the same reader installed beside the writer.
     pub fn with_peer_sources(
         static_peers: std::collections::BTreeSet<PeerCandidate>,
         snapshot_candidates: std::collections::BTreeSet<PeerCandidate>,
         ledger_candidates: std::collections::BTreeSet<PeerCandidate>,
         peer_mix: PeerMix,
         block_delays: BlockDelayWindow,
+        resolutions: PeerResolutions,
     ) -> Self {
-        let (tx, rx) = unbounded_channel::<Job>();
-        let pending = Arc::new(AtomicUsize::new(0));
-        let (writer, resolutions) = PeerResolutions::new();
         let mut initial_peers =
             PeerPerformance::with_sources(static_peers, snapshot_candidates, ledger_candidates, peer_mix);
-        initial_peers.bind_resolutions(resolutions.clone());
-        let join = spawn_worker(rx, Arc::clone(&pending), initial_peers, block_delays, Probe::none());
+        initial_peers.bind_resolutions(resolutions);
+        Self::start(initial_peers, block_delays)
+    }
 
-        Self::from_parts(tx, pending, join, resolutions, ResolutionsInstall::Shared(writer))
+    fn start(initial_peers: PeerPerformance, block_delays: BlockDelayWindow) -> Self {
+        let (tx, rx) = unbounded_channel::<Job>();
+        let pending = Arc::new(AtomicUsize::new(0));
+        let join = spawn_worker(rx, Arc::clone(&pending), initial_peers, block_delays, Probe::none());
+        Self::from_parts(tx, pending, join)
     }
 
     /// Worker that waits on `release` before receiving, so a test can fill the queue first.
@@ -412,44 +384,16 @@ impl Performance {
             BlockDelayWindow::default(),
             Probe::hold(Arc::clone(&probe)),
         );
-        // `initial` may already hold a table, but this constructor does not have its writer.
-        let (_, resolutions) = PeerResolutions::new();
-        (Self::from_parts(tx, pending, join, resolutions, ResolutionsInstall::Private), release_tx, probe)
+        (Self::from_parts(tx, pending, join), release_tx, probe)
     }
 
-    fn from_parts(
-        tx: UnboundedSender<Job>,
-        pending: Arc<AtomicUsize>,
-        join: JoinHandle<()>,
-        resolutions: PeerResolutions,
-        resolutions_install: ResolutionsInstall,
-    ) -> Self {
+    fn from_parts(tx: UnboundedSender<Job>, pending: Arc<AtomicUsize>, join: JoinHandle<()>) -> Self {
         Self {
             tx,
             pending,
             last_queue_warn: Arc::new(Mutex::new(None)),
             worker: Arc::new(WorkerGuard { join: Mutex::new(Some(join)) }),
             spans: Arc::new(Mutex::new(HeaderSpanBook::default())),
-            resolutions,
-            resolutions_install: Arc::new(Mutex::new(resolutions_install)),
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn peer_resolutions(&self) -> PeerResolutions {
-        self.resolutions.clone()
-    }
-
-    pub(super) fn claim_resolutions(&self) -> ResolutionsClaim {
-        let mut slot = self.resolutions_install.lock();
-        match std::mem::replace(&mut *slot, ResolutionsInstall::Installed) {
-            ResolutionsInstall::Shared(writer) => ResolutionsClaim::Shared { writer, reader: self.resolutions.clone() },
-            #[cfg(test)]
-            ResolutionsInstall::Private => {
-                *slot = ResolutionsInstall::Private;
-                ResolutionsClaim::Private
-            }
-            ResolutionsInstall::Installed => ResolutionsClaim::Installed,
         }
     }
 
