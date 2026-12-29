@@ -985,7 +985,7 @@ fn a_handed_over_connection_that_dies_before_handshake_is_a_failed_dial() {
     sim.running.run(Run::skip_and_resolve()).assert_idle();
 
     assert_eq!(sim.recorder.connect_failures().len(), 1);
-    assert_eq!(sim.recorder.connect_failures()[0].0, PeerCandidate::from(peer));
+    assert_eq!(sim.recorder.connect_failures()[0].0, peer);
     assert!(sim.recorder.established().is_empty());
     assert!(sim.recorder.closed().is_empty());
     assert_eq!(closed_ids(&sim), vec![conn_id]);
