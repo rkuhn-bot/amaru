@@ -258,7 +258,6 @@ impl Dialer {
                     Some(next)
                 });
                 if let Some(next) = next {
-                    record_connect_failed(eff, peer).await;
                     self.deferred.push_back(DialJob { head, peer: next });
                 }
             }
@@ -667,8 +666,7 @@ mod tests {
         running.run(Run::skip_and_resolve()).assert_idle();
 
         assert_eq!(rx.drain().collect::<Vec<_>>(), vec![ManagerMessage::Dialed(second, conn_id)]);
-        assert_eq!(recorder.connect_failures().len(), 1);
-        assert_eq!(recorder.connect_failures()[0].0, PeerCandidate::from(first));
+        assert!(recorder.connect_failures().is_empty());
         let state = running.get_state(&dialer).expect("dialer idle");
         assert!(state.dials.is_empty());
     }
@@ -692,7 +690,7 @@ mod tests {
 
         assert!(rx.drain().next().is_none());
         let failed: Vec<_> = recorder.connect_failures().into_iter().map(|(peer, _)| peer).collect();
-        assert_eq!(failed, vec![PeerCandidate::from(first), PeerCandidate::from(second)]);
+        assert_eq!(failed, vec![second]);
         let state = running.get_state(&dialer).expect("dialer idle");
         assert!(state.dials.is_empty());
     }

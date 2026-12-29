@@ -73,7 +73,7 @@
 //! | `select_outbound` | peer selection | peer selection | C8 | worker copies inputs; caller samples |
 //! | `rank_peers_for_churn` | peer selection | peer selection | C8 | worker copies scores; caller ranks |
 //! | `set_ledger_candidates` | peer selection | outbound pools | C8 | recorded immediately |
-//! | `note_dial` | peer selection | retention | C8 | records the dial candidate for the socket; bumps activity |
+//! | `note_dial` | peer selection | retention | C8 | records the dial candidate for the head and its alternatives; bumps activity |
 //! | `is_static_peer` | peer selection | churn | C8 | on demand |
 //! | `source_counts` | peer selection | peer selection | C8 | on demand |
 //! | `evict_records` | peer selection | retention | C8 | recorded immediately, every five minutes; at most 256 entries; does not bump generation |

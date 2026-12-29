@@ -599,6 +599,32 @@ impl PeerSelection {
         self.dial_release_after.remove(&id);
     }
 
+    /// Drop dial sources for this attempt. `keep` stays until that bearer closes.
+    async fn forget_dial_sources(
+        &self,
+        id: amaru_protocols::dialer::DialId,
+        keep: Option<Peer>,
+        eff: &Effects<PeerSelectionMsg>,
+    ) {
+        let addrs = self.dial_source_addrs(id);
+        self.forget_addrs(&addrs, keep, eff).await;
+    }
+
+    fn dial_source_addrs(&self, id: amaru_protocols::dialer::DialId) -> BTreeSet<Peer> {
+        match self.dial_addresses.get(&id) {
+            Some(addrs) => addrs.clone(),
+            None => self.peer_for_dial(id).into_iter().collect(),
+        }
+    }
+
+    async fn forget_addrs(&self, addrs: &BTreeSet<Peer>, keep: Option<Peer>, eff: &Effects<PeerSelectionMsg>) {
+        for addr in addrs {
+            if keep != Some(*addr) {
+                eff.external(Performance::forget_dial(*addr)).await;
+            }
+        }
+    }
+
     /// The intent is gone and Cancel has been sent. Keep the addresses until the dialer
     /// reports. The next round wakes after the hold-off, while a connect that started
     /// as the cancel was sent may still be running. The backstop waits out the hold-off
@@ -663,7 +689,7 @@ impl PeerSelection {
         if !budget.send_dial(eff, &dialer, id, peer, alternatives.clone()).await {
             return false;
         }
-        eff.external(Performance::note_dial(origin, candidate.clone(), peer, now)).await;
+        eff.external(Performance::note_dial(origin, candidate.clone(), peer, alternatives.clone(), now)).await;
         if self.resolves_by_name(&candidate, eff).await {
             self.bound.insert(candidate.clone(), peer);
         }
@@ -703,6 +729,7 @@ impl PeerSelection {
             DialReport::Established { id, peer, conn_id } => (id, Some((peer, conn_id))),
             DialReport::Failed { id } => (id, None),
             DialReport::Dropped { id } => {
+                self.forget_dial_sources(id, None, eff).await;
                 self.release_dial(id);
                 if let Some(peer) = self.peer_for_dial(id) {
                     let candidate = match self.outbound_peers.remove(&peer) {
@@ -718,7 +745,6 @@ impl PeerSelection {
                     if !self.inbound_peers.contains_key(&peer) {
                         self.unbind_peer(&peer);
                     }
-                    eff.external(Performance::forget_dial(peer)).await;
                     // The dialer refused or cancelled this attempt. Without a hold the next
                     // round would send the same dial again.
                     if let Some(candidate) = candidate {
@@ -730,11 +756,15 @@ impl PeerSelection {
             }
         };
         let Some(peer) = self.peer_for_dial(id) else {
+            self.forget_dial_sources(id, None, eff).await;
             self.release_dial(id);
             return;
         };
+        let keep = established.as_ref().map(|(connected, _)| *connected);
+        let settled = self.dial_source_addrs(id);
         self.release_dial(id);
         if let Some((connected, conn_id)) = established {
+            self.forget_addrs(&settled, keep, eff).await;
             self.dial_failures.remove(&peer);
             if let Some(OutboundIntent::Dialing { conn, .. }) = self.outbound_peers.get_mut(&peer) {
                 *conn = Some(conn_id);
@@ -766,6 +796,7 @@ impl PeerSelection {
                 if let Some(intent) = other {
                     self.outbound_peers.insert(peer, intent);
                 }
+                self.forget_addrs(&settled, None, eff).await;
                 return;
             }
         };
@@ -780,11 +811,13 @@ impl PeerSelection {
         };
         if failures >= DIAL_FORGET_AFTER && !static_peer {
             self.forgotten.insert(peer);
+            self.forget_addrs(&settled, None, eff).await;
             return;
         }
         let seed: [u8; 32] = eff.external(GenerateRandomSeed).await;
         let hold = failed_dial_hold(failures, seed);
         self.hold_dial_many(peer, names.into_iter().chain(std::iter::once(candidate)), now, hold);
+        self.forget_addrs(&settled, None, eff).await;
     }
 
     /// Hold the dialled candidate until `now + hold`. A later call keeps the further deadline.
@@ -1256,6 +1289,7 @@ impl PeerSelection {
                 // The handshake died before the peers view installed this id, so there is no
                 // close to match. The manager already dropped the socket.
                 if connect_failed_since(view, peer, since) {
+                    self.forget_dial_sources(id, None, eff).await;
                     self.release_dial(id);
                     self.outbound_peers.remove(&peer);
                     if !self.inbound_peers.contains_key(&peer) {
@@ -1281,6 +1315,7 @@ impl PeerSelection {
                     } else {
                         self.clear_dial_holdoff(peer, &candidate, eff).await;
                     }
+                    self.forget_dial_sources(id, None, eff).await;
                     self.release_dial(id);
                     self.outbound_peers.remove(&peer);
                     self.unbind_peer(&peer);
@@ -1336,6 +1371,7 @@ impl PeerSelection {
     ) {
         if let Some(OutboundIntent::Dialing { id, .. }) = self.outbound_peers.get(&peer) {
             let id = *id;
+            self.forget_dial_sources(id, Some(peer), eff).await;
             self.release_dial(id);
         }
         let bearer = DesiredBearer::cooling(conn_id, candidate, now);
@@ -1433,7 +1469,7 @@ impl PeerSelection {
             }
             match conn.direction {
                 ConnectionDirection::Inbound => self.adopt_inbound(conn),
-                ConnectionDirection::Outbound => self.adopt_outbound(conn, now),
+                ConnectionDirection::Outbound => self.adopt_outbound(conn, now, eff).await,
             }
             self.consider_remote_cold(peer, conn.conn_id, now, eff, budget).await;
         }
@@ -1645,7 +1681,7 @@ impl PeerSelection {
         }
     }
 
-    fn adopt_outbound(&mut self, conn: &ViewConnection, now: Instant) {
+    async fn adopt_outbound(&mut self, conn: &ViewConnection, now: Instant, eff: &Effects<PeerSelectionMsg>) {
         if let Some(OutboundIntent::Connected(bearer)) = self.outbound_peers.get_mut(&conn.peer)
             && bearer.id == conn.conn_id
         {
@@ -1655,6 +1691,7 @@ impl PeerSelection {
         let peer = conn.peer;
         if let Some(OutboundIntent::Dialing { id, .. }) = self.outbound_peers.get(&peer) {
             let id = *id;
+            self.forget_dial_sources(id, Some(peer), eff).await;
             self.release_dial(id);
         }
         // A retired socket kept dialling until this handshake appeared. Install it cooled,
@@ -2176,7 +2213,7 @@ pub async fn stage(mut state: PeerSelection, msg: PeerSelectionMsg, eff: Effects
                 .filter(|bearer| bearer.full_duplex)
                 .map(|bearer| (bearer.id, bearer.wanted));
             if state.outbound_peers.contains_key(&peer) {
-                eff.external(Performance::note_dial(origin, candidate.clone(), peer, now)).await;
+                eff.external(Performance::note_dial(origin, candidate.clone(), peer, Vec::new(), now)).await;
                 if state.resolves_by_name(&candidate, &eff).await {
                     state.bound.insert(candidate.clone(), peer);
                 }
@@ -2194,7 +2231,7 @@ pub async fn stage(mut state: PeerSelection, msg: PeerSelectionMsg, eff: Effects
                         .get(&peer)
                         .is_some_and(|bearer| bearer.wanted == MiniProtocolUse::Diffusion);
                     if raised && state.resolves_by_name(&candidate, &eff).await {
-                        eff.external(Performance::note_dial(origin, candidate.clone(), peer, now)).await;
+                        eff.external(Performance::note_dial(origin, candidate.clone(), peer, Vec::new(), now)).await;
                         state.bound.insert(candidate, peer);
                     }
                 }

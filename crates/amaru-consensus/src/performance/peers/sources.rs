@@ -117,7 +117,25 @@ impl PeerPerformance {
     ///
     /// An inbound bearer of this socket keeps its observations on the socket. The dial map is
     /// left unchanged so a raised duplex inbound cannot move those observations onto the name.
-    pub fn note_dial(&mut self, _origin: PeerSource, candidate: &PeerCandidate, peer: Peer, at: Instant) {
+    pub fn note_dial(
+        &mut self,
+        _origin: PeerSource,
+        candidate: &PeerCandidate,
+        peer: Peer,
+        alternatives: &[Peer],
+        at: Instant,
+    ) {
+        self.remember_dial_source(candidate, peer);
+        for alternative in alternatives {
+            self.remember_dial_source(candidate, *alternative);
+        }
+        self.note_activity(candidate, at);
+    }
+
+    /// Remember the candidate a dialled socket was for.
+    ///
+    /// An inbound bearer of this socket keeps its observations on the socket.
+    fn remember_dial_source(&mut self, candidate: &PeerCandidate, peer: Peer) {
         let inbound = self
             .connections
             .values()
@@ -125,7 +143,6 @@ impl PeerPerformance {
         if !inbound {
             self.dial_sources.insert(peer, candidate.clone());
         }
-        self.note_activity(candidate, at);
     }
 
     /// Forget the candidate a dial of `peer` was for.

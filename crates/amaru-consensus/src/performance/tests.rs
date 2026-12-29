@@ -411,7 +411,7 @@ fn failed_hostname_is_offered_when_nothing_better_remains() {
         PeerMix::parse("snapshot~1@10s").unwrap(),
     );
     record_resolution(&mut peers, &host, &resolved);
-    peers.note_dial(PeerSource::Snapshot, &host, socket(&resolved), t(0));
+    peers.note_dial(PeerSource::Snapshot, &host, socket(&resolved), &[], t(0));
     peers.record_connection_failure(&resolved, t(0));
 
     let picked = peers.select_outbound(SelectOutboundParams {
@@ -443,7 +443,7 @@ fn open_slots_fill_worse_scores_after_better_ones() {
         PeerMix::parse("snapshot~1@10s").unwrap(),
     );
     record_resolution(&mut peers, &failed, &resolved);
-    peers.note_dial(PeerSource::Snapshot, &failed, socket(&resolved), t(0));
+    peers.note_dial(PeerSource::Snapshot, &failed, socket(&resolved), &[], t(0));
     peers.record_connection_failure(&resolved, t(0));
 
     let picked = peers.select_outbound(SelectOutboundParams {
@@ -691,7 +691,7 @@ fn a_static_resolution_marks_the_socket_static() {
     record_resolution(&mut peers, &host, &resolved);
     assert!(peers.is_static_peer(&host), "the name is the static pool member");
     assert!(!peers.is_static_peer(&resolved), "a resolved socket does not take the name's pool");
-    peers.note_dial(PeerSource::Ledger, &host, socket(&resolved), t(1));
+    peers.note_dial(PeerSource::Ledger, &host, socket(&resolved), &[], t(1));
     assert!(peers.is_static_peer(&host), "a dial does not replace the pool source");
     assert!(!peers.is_static_peer(&resolved), "a dial does not make the socket static");
     let picked = peers.select_outbound(SelectOutboundParams {
@@ -725,7 +725,7 @@ fn a_name_keeps_its_own_score_when_the_resolution_moves() {
         PeerMix::parse("snapshot~1").unwrap(),
     );
     peers.bind_resolutions(reader);
-    peers.note_dial(PeerSource::Snapshot, &named, socket(&failed_addr), t(0));
+    peers.note_dial(PeerSource::Snapshot, &named, socket(&failed_addr), &[], t(0));
     peers.record_connection_failure(&failed_addr, t(0));
 
     for seed in 0..20u8 {
@@ -2163,7 +2163,7 @@ fn an_inbound_observation_stays_on_the_socket_when_the_same_address_was_dialled(
     let socket_peer = Peer::for_test(3001);
     let socket_key = PeerCandidate::from(socket_peer);
     let mut peers = PeerPerformance::new();
-    peers.note_dial(crate::performance::PeerSource::Static, &host, socket_peer, t(0));
+    peers.note_dial(crate::performance::PeerSource::Static, &host, socket_peer, &[], t(0));
     let at = observed(1, 0);
     let (id, _) = conn_ids();
     peers.record_connection_established(
@@ -2196,7 +2196,7 @@ fn an_outbound_observation_scores_the_dial_candidate_and_not_an_alias() {
     writer.record(alias.clone(), vec![(0, socket_peer)]);
     let mut peers = PeerPerformance::new();
     peers.bind_resolutions(reader);
-    peers.note_dial(crate::performance::PeerSource::Static, &host, socket_peer, t(0));
+    peers.note_dial(crate::performance::PeerSource::Static, &host, socket_peer, &[], t(0));
     let at = observed(1, 0);
     let (id, _) = conn_ids();
     peers.record_connection_established(
@@ -2270,7 +2270,7 @@ fn a_note_dial_while_the_socket_is_inbound_does_not_become_the_dial_source() {
         },
         at,
     );
-    peers.note_dial(crate::performance::PeerSource::Static, &host, socket_peer, t(1));
+    peers.note_dial(crate::performance::PeerSource::Static, &host, socket_peer, &[], t(1));
     peers.record_connection_established(
         ConnectionRecord {
             peer: socket_peer,
@@ -2301,7 +2301,7 @@ fn a_moved_static_name_keeps_the_old_bearer_scored_on_that_name() {
     writer.record(host.clone(), vec![(0, first)]);
     let mut peers = PeerPerformance::new();
     peers.bind_resolutions(reader);
-    peers.note_dial(crate::performance::PeerSource::Static, &host, first, t(0));
+    peers.note_dial(crate::performance::PeerSource::Static, &host, first, &[], t(0));
     let at = observed(1, 0);
     let (id, _) = conn_ids();
     peers.record_connection_established(
@@ -2330,12 +2330,40 @@ fn a_moved_static_name_keeps_the_old_bearer_scored_on_that_name() {
 }
 
 #[test]
+fn an_alternative_address_scores_the_dial_candidate() {
+    let host = PeerCandidate::host("relay.example".parse().unwrap(), 3001);
+    let head = Peer::for_test(3001);
+    let alternative = Peer::for_test(3002);
+    let alternative_key = PeerCandidate::from(alternative);
+    let mut peers = PeerPerformance::new();
+    peers.note_dial(crate::performance::PeerSource::Static, &host, head, &[alternative], t(0));
+    let at = observed(1, 0);
+    let (id, _) = conn_ids();
+    peers.record_connection_established(
+        ConnectionRecord {
+            peer: alternative,
+            conn_id: id,
+            direction: ConnectionDirection::Outbound,
+            full_duplex: false,
+            advertisable: true,
+            local_use: MiniProtocolUse::None,
+            remote_initiators: RemoteInitiators::default(),
+            established_at: at,
+        },
+        at,
+    );
+    peers.record_header_announcement(&alternative_key, tip(1, 1), None, t(1));
+    assert!(peers.peer_covers_fragment(&host, &[hash(1)]));
+    assert!(!peers.peer_covers_fragment(&alternative_key, &[hash(1)]));
+}
+
+#[test]
 fn forgetting_a_dropped_dial_leaves_the_socket_unattributed() {
     let host = PeerCandidate::host("relay.example".parse().unwrap(), 3001);
     let socket_peer = Peer::for_test(3001);
     let socket_key = PeerCandidate::from(socket_peer);
     let mut peers = PeerPerformance::new();
-    peers.note_dial(crate::performance::PeerSource::Static, &host, socket_peer, t(0));
+    peers.note_dial(crate::performance::PeerSource::Static, &host, socket_peer, &[], t(0));
     peers.forget_dial(socket_peer);
     let at = observed(1, 0);
     let (id, _) = conn_ids();
