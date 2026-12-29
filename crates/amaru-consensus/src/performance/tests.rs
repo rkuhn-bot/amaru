@@ -2376,6 +2376,25 @@ fn a_whole_dial_failure_lands_on_the_dial_candidate() {
 }
 
 #[test]
+fn a_parallel_dial_failure_lands_on_the_dial_candidate() {
+    let host = PeerCandidate::host("relay.example".parse().unwrap(), 3001);
+    let head = Peer::for_test(3001);
+    let alternative = Peer::for_test(3002);
+    let head_key = PeerCandidate::from(head);
+    let alternative_key = PeerCandidate::from(alternative);
+    let mut peers = PeerPerformance::new();
+    peers.note_dial(crate::performance::PeerSource::Static, &host, head, &[alternative], t(0));
+    let at = observed(1, 0);
+    peers.record_connect_failed(&PeerCandidate::from(head), at);
+    peers.forget_dial(head);
+    peers.forget_dial(alternative);
+
+    assert_eq!(peers.share_flags(&host).map(|flags| flags.failure_count), Some(1));
+    assert!(peers.share_flags(&head_key).is_none());
+    assert!(peers.share_flags(&alternative_key).is_none());
+}
+
+#[test]
 fn forgetting_a_dropped_dial_leaves_the_socket_unattributed() {
     let host = PeerCandidate::host("relay.example".parse().unwrap(), 3001);
     let socket_peer = Peer::for_test(3001);
