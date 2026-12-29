@@ -316,7 +316,6 @@ impl Dialer {
             }
             Err(err) if wanted && !settled => {
                 info!(protocols::manager::peer::CONNECT_FAILED, peer, error = err.to_string());
-                record_connect_failed(eff, peer).await;
                 // A failure starts the next address at once, including "no route to host"
                 // and "network unreachable". The 250ms timer covers an attempt that is
                 // still open.
@@ -418,8 +417,12 @@ impl Dialer {
         if settled {
             return;
         }
-        let report = if wanted { DialReport::Failed { id } } else { DialReport::Dropped { id } };
-        self.report(report, eff).await;
+        if wanted {
+            record_connect_failed(eff, head).await;
+            self.report(DialReport::Failed { id }, eff).await;
+        } else {
+            self.report(DialReport::Dropped { id }, eff).await;
+        }
     }
 
     async fn report(&self, report: DialReport, eff: &Effects<DialerMsg>) {
@@ -847,7 +850,7 @@ mod tests {
     }
 
     #[test]
-    fn every_address_is_recorded_when_none_connect() {
+    fn a_dial_records_one_failure_when_none_connect() {
         let timeout = Duration::from_secs(10);
         let (mut network, dialer, mut rx) = setup_connector(timeout);
         let recorder = install_tracking(&mut network);
@@ -968,7 +971,7 @@ mod tests {
         let Effect::External { effect, .. } = hit.effect() else { panic!("expected connect effect") };
         let got = effect.cast_ref::<ConnectEffect>().expect("ConnectEffect");
         assert_eq!(got.peer, third);
-        assert_eq!(recorder.connect_failures().len(), 1);
+        assert!(recorder.connect_failures().is_empty());
     }
 
     #[test]
