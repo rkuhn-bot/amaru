@@ -18,7 +18,7 @@
 
 use std::time::Duration;
 
-use amaru_kernel::{BlockHeight, HeaderHash, PeerCandidate, Point, Slot};
+use amaru_kernel::{BlockHeight, HeaderHash, Peer, Point, Slot};
 use amaru_pure_stage::{BoxFuture, DurationDist, ExternalEffectAPI, Instant, Resources, SendData};
 
 use super::{enqueue, enqueue_and_emit_telemetry, require_perf};
@@ -32,7 +32,7 @@ use crate::{
 
 impl Performance {
     pub fn record_intersection(
-        peer: PeerCandidate,
+        peer: Peer,
         current: Point,
         parent: Option<HeaderHash>,
         at: Instant,
@@ -45,7 +45,7 @@ impl Performance {
     /// `already_stored` is set when the chain store already holds the header. That announcement
     /// can extend an open list (ranks 2 and 3) but does not start a new rank-1 line or lifecycle.
     pub fn record_header_announcement(
-        peer: PeerCandidate,
+        peer: Peer,
         header: Point,
         parent: Option<HeaderHash>,
         at: Instant,
@@ -66,7 +66,7 @@ impl Performance {
 
     #[expect(clippy::too_many_arguments)]
     pub fn record_block_delivery(
-        peer: PeerCandidate,
+        peer: Peer,
         hash: HeaderHash,
         height: BlockHeight,
         slot: Slot,
@@ -78,12 +78,7 @@ impl Performance {
         RecordBlockDeliveryEffect { peer, hash, height, slot, parent, at, response, bytes }
     }
 
-    pub fn record_rollback(
-        peer: PeerCandidate,
-        point: Point,
-        parent: Option<HeaderHash>,
-        at: Instant,
-    ) -> RecordRollbackEffect {
+    pub fn record_rollback(peer: Peer, point: Point, parent: Option<HeaderHash>, at: Instant) -> RecordRollbackEffect {
         RecordRollbackEffect { peer, point, parent, at }
     }
 }
@@ -93,7 +88,7 @@ impl Performance {
 // ---------------------------------------------------------------------------
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RecordIntersectionEffect {
-    pub(crate) peer: PeerCandidate,
+    pub(crate) peer: Peer,
     pub(crate) current: Point,
     pub(crate) parent: Option<HeaderHash>,
     pub(crate) at: Instant,
@@ -113,7 +108,7 @@ impl ExternalEffectAPI for RecordIntersectionEffect {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RecordHeaderAnnouncementEffect {
-    pub(crate) peer: PeerCandidate,
+    pub(crate) peer: Peer,
     pub(crate) header: Point,
     pub(crate) parent: Option<HeaderHash>,
     pub(crate) at: Instant,
@@ -143,7 +138,7 @@ impl ExternalEffectAPI for RecordHeaderAnnouncementEffect {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RecordBlockDeliveryEffect {
-    pub(crate) peer: PeerCandidate,
+    pub(crate) peer: Peer,
     pub(crate) hash: HeaderHash,
     pub(crate) height: BlockHeight,
     pub(crate) slot: Slot,
@@ -171,7 +166,7 @@ impl ExternalEffectAPI for RecordBlockDeliveryEffect {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RecordRollbackEffect {
-    pub(crate) peer: PeerCandidate,
+    pub(crate) peer: Peer,
     pub(crate) point: Point,
     pub(crate) parent: Option<HeaderHash>,
     pub(crate) at: Instant,

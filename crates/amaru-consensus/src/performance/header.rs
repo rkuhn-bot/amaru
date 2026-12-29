@@ -21,7 +21,7 @@
 
 use std::{collections::BTreeMap, time::Duration};
 
-use amaru_kernel::{BlockHeight, HeaderHash, Peer, PeerCandidate, Point, Slot};
+use amaru_kernel::{BlockHeight, HeaderHash, Peer, Point, Slot};
 use amaru_metrics::{BlockDelayShares, Meter, MetricRecorder, consensus::ConsensusMetrics};
 use amaru_observability::{debug, error};
 use amaru_pure_stage::Instant;
@@ -33,11 +33,6 @@ use super::{
 
 /// How many distinct announcing peers are logged for one header hash.
 const LOGGED_ANNOUNCEMENTS: usize = 3;
-
-/// Socket named by a header row. Callers still pass a socket candidate.
-fn header_peer(peer: &PeerCandidate) -> Option<Peer> {
-    peer.as_peer()
-}
 
 /// Tracks the processing of headers to produce a single `perf.header.lifecycle` telemetry payload
 /// per header when its block reaches a terminal state (adopted, invalidated, abandoned, or pruned).
@@ -83,8 +78,8 @@ pub struct HeaderPerformance {
 #[derive(Debug, Clone)]
 struct HeaderAudience {
     height: BlockHeight,
-    announced: Vec<PeerCandidate>,
-    delivered: Vec<PeerCandidate>,
+    announced: Vec<Peer>,
+    delivered: Vec<Peer>,
     /// The block was adopted. Later peers do not emit `header.announced`.
     adopted: bool,
     /// Header slot, once an announcement or a body delivery has supplied it.
@@ -92,7 +87,7 @@ struct HeaderAudience {
     /// Slot onset as a duration since the global epoch, from the first announcement that knew it.
     slot_onset: Option<Duration>,
     /// When each peer was asked for this body. The first ask of a peer wins.
-    asked_at: BTreeMap<PeerCandidate, Instant>,
+    asked_at: BTreeMap<Peer, Instant>,
 }
 
 impl HeaderAudience {
@@ -112,7 +107,7 @@ impl HeaderAudience {
 #[derive(Debug, Clone)]
 struct HeaderLifecycle {
     /// Peer from which the header was first received.
-    peer: PeerCandidate,
+    peer: Peer,
     /// Interval from virtual slot start to header reception, computed by the announcing stage.
     slot_start_to_header_micros: u64,
     /// Slot onset as a duration since the global epoch.
@@ -129,7 +124,7 @@ struct HeaderLifecycle {
 
 impl HeaderLifecycle {
     fn new(
-        peer: PeerCandidate,
+        peer: Peer,
         slot_start_to_header_micros: u64,
         slot_onset: Duration,
         height: BlockHeight,
@@ -531,7 +526,7 @@ impl HeaderPerformance {
     /// since the global epoch, kept so later blockperf lines can report milliseconds since then.
     pub fn apply_header_received(
         &mut self,
-        peer: &PeerCandidate,
+        peer: &Peer,
         tip: Point,
         received_at: Instant,
         slot_start_to_header_micros: u64,
@@ -545,7 +540,7 @@ impl HeaderPerformance {
             return self.extend_announcement(peer, hash, height, slot, received_at, slot_onset).into_iter().collect();
         }
         self.lifecycles.entry(hash).or_insert_with(|| {
-            HeaderLifecycle::new(peer.clone(), slot_start_to_header_micros, slot_onset, height, received_at)
+            HeaderLifecycle::new(*peer, slot_start_to_header_micros, slot_onset, height, received_at)
         });
         self.note_announcement(peer, hash, height, slot, received_at, slot_onset).into_iter().collect()
     }
@@ -571,12 +566,7 @@ impl HeaderPerformance {
     /// The first ask of a given peer is kept, so a later staggered ask of a new peer gets its own
     /// timestamp and a repeat ask does not move the original. Returns one `block.requested` line
     /// per header.
-    pub fn apply_peers_asked(
-        &mut self,
-        hashes: &[HeaderHash],
-        peers: &[PeerCandidate],
-        at: Instant,
-    ) -> Vec<HeaderTelemetry> {
+    pub fn apply_peers_asked(&mut self, hashes: &[HeaderHash], peers: &[Peer], at: Instant) -> Vec<HeaderTelemetry> {
         let mut ordered = peers.to_vec();
         ordered.sort();
         ordered.dedup();
@@ -586,7 +576,7 @@ impl HeaderPerformance {
             .map(|hash| {
                 let audience = self.audience_mut(*hash, BlockHeight::from(0));
                 for peer in &ordered {
-                    audience.asked_at.entry(peer.clone()).or_insert(at);
+                    audience.asked_at.entry(*peer).or_insert(at);
                 }
                 let slot_latency_ms = audience.slot_onset.map(|onset| latency_since_onset(onset, at));
                 let (slot, block_height) = audience.logged_slot_and_height();
@@ -615,7 +605,7 @@ impl HeaderPerformance {
     /// The first reception also returns the block's delay.
     pub fn apply_block_downloaded(
         &mut self,
-        peer: &PeerCandidate,
+        peer: &Peer,
         hash: &HeaderHash,
         height: BlockHeight,
         slot: Slot,
@@ -672,10 +662,7 @@ impl HeaderPerformance {
             Some(audience) => {
                 audience.adopted = true;
                 audience.slot.get_or_insert(slot);
-                (
-                    audience.delivered.first().and_then(header_peer),
-                    audience.slot_onset.map(|onset| latency_since_onset(onset, now)),
-                )
+                (audience.delivered.first().copied(), audience.slot_onset.map(|onset| latency_since_onset(onset, now)))
             }
             None => (None, None),
         };
@@ -721,7 +708,7 @@ impl HeaderPerformance {
 
     /// First peer that announced `hash`, if tracked (tests / diagnostics).
     pub fn first_announcer(&self, hash: &HeaderHash) -> Option<Peer> {
-        self.lifecycles.get(hash).and_then(|lifecycle| header_peer(&lifecycle.peer))
+        self.lifecycles.get(hash).map(|lifecycle| lifecycle.peer)
     }
 
     /// Stage-computed slot-start interval for `hash`, if tracked (tests / diagnostics).
@@ -738,7 +725,7 @@ impl HeaderPerformance {
 impl HeaderPerformance {
     fn note_announcement(
         &mut self,
-        peer: &PeerCandidate,
+        peer: &Peer,
         hash: HeaderHash,
         height: BlockHeight,
         slot: Slot,
@@ -757,7 +744,7 @@ impl HeaderPerformance {
     /// has since fallen off the horizon. Either way there is no rank-1 line to emit.
     fn extend_announcement(
         &mut self,
-        peer: &PeerCandidate,
+        peer: &Peer,
         hash: HeaderHash,
         height: BlockHeight,
         slot: Slot,
@@ -775,7 +762,7 @@ impl HeaderPerformance {
 
     fn push_announcer(
         audience: &mut HeaderAudience,
-        peer: &PeerCandidate,
+        peer: &Peer,
         hash: HeaderHash,
         slot: Slot,
         height: BlockHeight,
@@ -784,12 +771,12 @@ impl HeaderPerformance {
         if audience.adopted || audience.announced.contains(peer) || audience.announced.len() >= LOGGED_ANNOUNCEMENTS {
             return None;
         }
-        audience.announced.push(peer.clone());
+        audience.announced.push(*peer);
         let rank = audience.announced.len() as u64;
         let slot_latency_ms = audience.slot_onset.map(|onset| latency_since_onset(onset, at));
         Some(HeaderTelemetry::Announced {
             hash,
-            peer: header_peer(peer)?,
+            peer: *peer,
             rank,
             slot,
             block_height: height.as_u64(),
@@ -799,7 +786,7 @@ impl HeaderPerformance {
 
     fn note_delivery(
         &mut self,
-        peer: &PeerCandidate,
+        peer: &Peer,
         hash: HeaderHash,
         height: BlockHeight,
         slot: Slot,
@@ -811,13 +798,13 @@ impl HeaderPerformance {
         if audience.delivered.contains(peer) {
             return None;
         }
-        audience.delivered.push(peer.clone());
+        audience.delivered.push(*peer);
         let rank = audience.delivered.len() as u64;
         let slot_latency_ms = audience.slot_onset.map(|onset| latency_since_onset(onset, at));
         let fetch_latency_ms = audience.asked_at.get(peer).map(|asked| since_ms(*asked, at));
         Some(HeaderTelemetry::Received {
             hash,
-            peer: header_peer(peer)?,
+            peer: *peer,
             rank,
             slot,
             block_height: height.as_u64(),
@@ -895,7 +882,7 @@ impl HeaderPerformance {
 
         vec![HeaderTelemetry::Lifecycle {
             hash: Some(*hash),
-            peer: header_peer(&lifecycle.peer),
+            peer: Some(lifecycle.peer),
             outcome,
             error: None,
             slot_start_to_header_micros,
