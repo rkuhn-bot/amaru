@@ -741,7 +741,10 @@ impl PeerSelection {
             if demoted >= want {
                 break;
             }
-            let Some(peer) = candidate.as_peer().or_else(|| self.bound.get(&candidate).copied()) else {
+            let Some(peer) = self.outbound_peers.iter().find_map(|(peer, intent)| match intent {
+                OutboundIntent::Connected(_) if self.outbound_candidate(*peer) == candidate => Some(*peer),
+                OutboundIntent::Dialing { .. } | OutboundIntent::Connected(_) => None,
+            }) else {
                 continue;
             };
             let Some(OutboundIntent::Connected(bearer)) = self.outbound_peers.get(&peer) else {
