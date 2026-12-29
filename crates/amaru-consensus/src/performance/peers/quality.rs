@@ -109,33 +109,39 @@ fn churn_badness(scores: &PeerScores) -> f64 {
 impl PeerPerformance {
     pub fn record_fetch_failure(&mut self, peers: &[PeerCandidate], at: Instant) {
         for peer in peers {
+            let peer = self.observation_candidate(peer);
             {
                 let state = self.peers.entry(peer.clone()).or_default();
                 state.scores.fetch_timeouts = state.scores.fetch_timeouts.saturating_add(1);
                 state.scores.last_change = Some(at);
             }
-            self.note_activity(peer, at);
+            self.note_activity(&peer, at);
         }
     }
 
     pub fn record_keepalive_rtt(&mut self, peer: &PeerCandidate, rtt: Duration, at: Instant) {
+        let peer = self.observation_candidate(peer);
         {
             let state = self.peers.entry(peer.clone()).or_default();
             state.scores.keepalive_rtt_latest = Some(rtt);
             state.scores.keepalive_rtt_ewma = Some(ewma_duration(state.scores.keepalive_rtt_ewma, rtt));
             state.scores.last_change = Some(at);
         }
-        self.note_activity(peer, at);
+        self.note_activity(&peer, at);
     }
 
     /// Copy the rows churn ranking needs. Ordering is the caller's.
     pub fn churn_inputs(&self, candidates: &[PeerCandidate]) -> Vec<ChurnInput> {
         candidates
             .iter()
-            .map(|peer| ChurnInput {
-                peer: super::row_peer(peer),
-                scores: self.scores(peer),
-                is_static: self.is_static_peer(peer),
+            .filter_map(|peer| {
+                let socket = self.socket_of(peer)?;
+                let candidate = self.observation_candidate(peer);
+                Some(ChurnInput {
+                    peer: socket,
+                    scores: self.scores(&candidate),
+                    is_static: self.is_static_peer(&candidate),
+                })
             })
             .collect()
     }

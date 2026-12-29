@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Outbound candidate pools (static, shared, snapshot, ledger) and dial-origin memory.
+//! Outbound candidate pools (static, shared, snapshot, ledger) and the source of a resolved address.
 
 use std::{collections::BTreeSet, net::SocketAddr, time::Duration};
 
@@ -54,7 +54,9 @@ impl PeerPerformance {
         addrs: &[SocketAddr],
         at: Instant,
     ) -> SharedIngestResult {
-        let from_peer = super::row_peer(from);
+        let Some(from_peer) = from.as_peer().or_else(|| self.socket_of(from)) else {
+            return SharedIngestResult { added: 0, dropped: 0, total: self.shared_peers.len() };
+        };
         let mut added = 0usize;
         let mut dropped = 0usize;
         for addr in addrs {
@@ -110,34 +112,18 @@ impl PeerPerformance {
         }
     }
 
-    /// Remember a dial so Host/SRV names keep their source half-life and later picks can score
-    /// against the last address, without replacing the candidate in its pool.
-    pub fn note_dial(&mut self, origin: PeerSource, candidate: &PeerCandidate, peer: &PeerCandidate, at: Instant) {
-        let resolved = super::row_peer(peer);
-        if let Some(previous) = self.last_peer.insert(candidate.clone(), resolved)
-            && previous != resolved
-        {
-            let previous_key = PeerCandidate::from(previous);
-            let empty = self.last_peer_by_peer.get_mut(&previous_key).is_some_and(|aliases| {
-                aliases.remove(candidate);
-                aliases.is_empty()
-            });
-            if empty {
-                self.last_peer_by_peer.remove(&previous_key);
-            }
-        }
-        self.last_peer_by_peer.entry(peer.clone()).or_default().insert(candidate.clone());
-        self.note_activity(peer, at);
-        match self.peer_origin.get(peer) {
-            Some(existing) if *existing <= origin => {}
-            _ => {
-                self.peer_origin.insert(peer.clone(), origin);
-            }
-        }
+    /// Record that `peer` was dialled for `candidate`.
+    pub fn note_dial(&mut self, _origin: PeerSource, candidate: &PeerCandidate, peer: Peer, at: Instant) {
+        self.dial_sources.insert(peer, candidate.clone());
+        self.note_activity(candidate, at);
     }
 
-    /// Canonical origin: static > shared > snapshot > ledger.
+    /// Canonical origin: static, then shared, then snapshot, then ledger.
     pub fn canonical_source(&self, peer: &PeerCandidate) -> Option<PeerSource> {
+        self.pool_source(peer)
+    }
+
+    fn pool_source(&self, peer: &PeerCandidate) -> Option<PeerSource> {
         if self.static_peers.contains(peer) {
             Some(PeerSource::Static)
         } else if self.shared_peers.contains(peer) {
@@ -147,7 +133,7 @@ impl PeerPerformance {
         } else if self.ledger_candidates.contains(peer) {
             Some(PeerSource::Ledger)
         } else {
-            self.peer_origin.get(peer).copied()
+            None
         }
     }
 
@@ -171,13 +157,6 @@ impl PeerPerformance {
         let mut pool = BTreeSet::new();
         pool.extend(self.static_peers.iter().filter_map(PeerCandidate::as_peer));
         pool.extend(self.shared_peers.iter().filter_map(PeerCandidate::as_peer));
-        for key in self.peers.keys() {
-            if self.canonical_source(key) == Some(PeerSource::Static)
-                || self.canonical_source(key) == Some(PeerSource::Shared)
-            {
-                pool.insert(super::row_peer(key));
-            }
-        }
         pool.retain(|p| {
             let socket = PeerCandidate::from(*p);
             !self.ledger_candidates.contains(&socket) && !self.snapshot_candidates.contains(&socket)

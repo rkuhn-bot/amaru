@@ -77,7 +77,10 @@ impl PeerPerformance {
             .into_iter()
             .map(|peer| {
                 let key = PeerCandidate::from(peer);
-                let shareable = !self.peers.contains_key(&key) || self.ok_for_sharing(&key, now);
+                let handshake_allows = self.share_facts.get(&peer).is_none_or(|facts| facts.advertisable);
+                let scored = self.share_facts.get(&peer).map(|facts| facts.candidate.clone()).unwrap_or(key);
+                let shareable =
+                    handshake_allows && (!self.peers.contains_key(&scored) || self.ok_for_sharing(&scored, now));
                 ShareCandidate { peer, address: SocketAddr::from(peer), shareable }
             })
             .collect()
