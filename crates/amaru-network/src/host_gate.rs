@@ -355,7 +355,7 @@ mod tests {
     }
 
     fn found() -> HostLookup {
-        HostLookup::Found(Peer::from_str("203.0.113.5:3001").unwrap())
+        HostLookup::Found(vec![Peer::from_str("203.0.113.5:3001").unwrap()])
     }
 
     fn gate(
