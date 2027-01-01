@@ -18,6 +18,7 @@ use std::{collections::BTreeSet, net::SocketAddr, time::Duration};
 
 use amaru_kernel::{Peer, PeerCandidate};
 use amaru_observability::warn;
+use amaru_ouroboros::ConnectionDirection;
 use amaru_pure_stage::Instant;
 
 use super::{PeerPerformance, peer_mix::PeerSource, reputation::DEFAULT_PEER_MALUS_HALF_LIFE};
@@ -113,8 +114,17 @@ impl PeerPerformance {
     }
 
     /// Record that `peer` was dialled for `candidate`.
+    ///
+    /// An inbound bearer of this socket keeps its observations on the socket. The dial map is
+    /// left unchanged so a raised duplex inbound cannot move those observations onto the name.
     pub fn note_dial(&mut self, _origin: PeerSource, candidate: &PeerCandidate, peer: Peer, at: Instant) {
-        self.dial_sources.insert(peer, candidate.clone());
+        let inbound = self
+            .connections
+            .values()
+            .any(|live| live.record.peer == peer && live.record.direction == ConnectionDirection::Inbound);
+        if !inbound {
+            self.dial_sources.insert(peer, candidate.clone());
+        }
         self.note_activity(candidate, at);
     }
 
