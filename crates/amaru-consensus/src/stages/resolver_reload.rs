@@ -12,33 +12,73 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Reload the system DNS client on a schedule and on hangup.
+//! Reload the system DNS client on a schedule and on hangup, and re-resolve
+//! static names when their answers expire.
 //!
-//! The schedule is `schedule_after` on this stage. A hangup is an input
-//! message. The signal handler does not touch this state.
+//! Both schedules are `schedule_after` on this stage. A hangup is an input
+//! message. The signal handler does not touch this state. Each static name has
+//! a due time, and one check is armed for the earliest of them.
 
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
-use amaru_pure_stage::{Effects, ScheduleId};
+use amaru_kernel::PeerCandidate;
+use amaru_pure_stage::{Effects, Instant, ScheduleId, StageRef};
 use serde::{Deserialize, Serialize};
 
-use crate::performance::RebuildResolverEffect;
+use crate::{
+    performance::{PeerSource, RebuildResolverEffect, ResolvePeerCandidate},
+    stages::peer_selection::PeerSelectionMsg,
+};
 
 const PERIOD: Duration = Duration::from_secs(60);
 const RETRY_SECS: [u64; 5] = [1, 3, 6, 9, 12];
 
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolverReload {
     generation: u64,
     pending: Option<ScheduleId>,
     failures: u32,
+    peer_selection: StageRef<PeerSelectionMsg>,
+    /// When each static name should be looked up again.
+    dues: BTreeMap<PeerCandidate, Instant>,
+    /// The one armed check, for the earliest due name.
+    next_check: Option<ScheduleId>,
+}
+
+impl Default for ResolverReload {
+    fn default() -> Self {
+        Self {
+            generation: 0,
+            pending: None,
+            failures: 0,
+            peer_selection: StageRef::blackhole(),
+            dues: BTreeMap::new(),
+            next_check: None,
+        }
+    }
+}
+
+impl ResolverReload {
+    pub fn watching(peer_selection: StageRef<PeerSelectionMsg>) -> Self {
+        Self { peer_selection, ..Self::default() }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResolverReloadMsg {
     Start,
-    Due { generation: u64 },
+    Due {
+        generation: u64,
+    },
     Sighup,
+    /// Look up `candidate` again after `after`.
+    Arm {
+        candidate: PeerCandidate,
+        after: Duration,
+    },
+    Check {
+        candidate: PeerCandidate,
+    },
 }
 
 pub async fn stage(state: ResolverReload, msg: ResolverReloadMsg, eff: Effects<ResolverReloadMsg>) -> ResolverReload {
@@ -47,7 +87,62 @@ pub async fn stage(state: ResolverReload, msg: ResolverReloadMsg, eff: Effects<R
         ResolverReloadMsg::Sighup => reload(state, eff).await,
         ResolverReloadMsg::Due { generation } if generation == state.generation => reload(state, eff).await,
         ResolverReloadMsg::Due { .. } => state,
+        ResolverReloadMsg::Arm { candidate, after } => arm_check(state, eff, candidate, after).await,
+        ResolverReloadMsg::Check { candidate } => check_name(state, eff, candidate).await,
     }
+}
+
+async fn arm_check(
+    mut state: ResolverReload,
+    eff: Effects<ResolverReloadMsg>,
+    candidate: PeerCandidate,
+    after: Duration,
+) -> ResolverReload {
+    let now = eff.clock().await;
+    state.dues.insert(candidate, now + after);
+    rearm(&mut state, &eff, now).await;
+    state
+}
+
+async fn check_name(
+    mut state: ResolverReload,
+    eff: Effects<ResolverReloadMsg>,
+    _candidate: PeerCandidate,
+) -> ResolverReload {
+    let now = eff.clock().await;
+    if state.next_check.is_some_and(|id| id.time() <= now) {
+        state.next_check = None;
+    }
+    let due: Vec<PeerCandidate> =
+        state.dues.iter().filter(|(_, at)| **at <= now).map(|(candidate, _)| candidate.clone()).collect();
+    for candidate in due {
+        state.dues.remove(&candidate);
+        let result = eff.external(ResolvePeerCandidate::new(candidate, PeerSource::Static)).await;
+        if !state.peer_selection.is_blackhole() {
+            eff.send(&state.peer_selection, PeerSelectionMsg::Resolved(result)).await;
+        }
+    }
+    rearm(&mut state, &eff, now).await;
+    state
+}
+
+/// Keep a single check schedule, aimed at the earliest due name.
+async fn rearm(state: &mut ResolverReload, eff: &Effects<ResolverReloadMsg>, now: Instant) {
+    let earliest = state.dues.iter().min_by_key(|(_, at)| *at).map(|(name, at)| (name.clone(), *at));
+    let Some((name, at)) = earliest else {
+        if let Some(pending) = state.next_check.take() {
+            eff.cancel_schedule(pending).await;
+        }
+        return;
+    };
+    if state.next_check.is_some_and(|id| id.time() == at) {
+        return;
+    }
+    if let Some(pending) = state.next_check.take() {
+        eff.cancel_schedule(pending).await;
+    }
+    let id = eff.schedule_after(ResolverReloadMsg::Check { candidate: name }, at.saturating_since(now)).await;
+    state.next_check = Some(id);
 }
 
 async fn reload(mut state: ResolverReload, eff: Effects<ResolverReloadMsg>) -> ResolverReload {
@@ -166,6 +261,116 @@ mod tests {
         assert_eq!(state.failures, 0);
         assert_eq!(state.pending.map(|id| id.time()), Some(sighup_at + PERIOD));
         assert_ne!(state.pending.unwrap().time(), after_success);
+    }
+
+    #[test]
+    fn one_schedule_per_name_fires_at_the_later_due_time() {
+        let name = amaru_kernel::PeerCandidate::host("relay.example".parse().unwrap(), 3001);
+        let _guards = [
+            amaru_pure_stage::register_data_deserializer::<ResolverReload>().boxed(),
+            amaru_pure_stage::register_data_deserializer::<ResolverReloadMsg>().boxed(),
+            amaru_pure_stage::register_effect_deserializer::<ResolvePeerCandidate>().boxed(),
+        ];
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let mut network = amaru_pure_stage::simulation::SimulationBuilder::default()
+            .with_trace_buffer(TraceBuffer::new_shared(100, 1_000_000))
+            .with_epoch_clock();
+        let stage_ref = network.stage("resolver_reload", stage);
+        let stage_ref = network.wire_up(stage_ref, ResolverReload::default());
+        let mut running = network.run(rt.handle());
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let answered = name.clone();
+        running.override_external_effect::<ResolvePeerCandidate>(usize::MAX, move |_| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            OverrideResult::handled(crate::performance::ResolvePeerCandidateResult {
+                candidate: answered.clone(),
+                origin: PeerSource::Static,
+                peer: None,
+                failure: Some(amaru_ouroboros::LookupClass::Other),
+                recheck_after: Some(Duration::from_secs(125)),
+            })
+        });
+
+        let now = running.now();
+        running.enqueue_msg(
+            &stage_ref,
+            [ResolverReloadMsg::Arm { candidate: name.clone(), after: Duration::from_secs(60) }],
+        );
+        running.run(Run { time: TimeAdvance::Until(now), externals: Externals::Resolve });
+        assert_eq!(latest(&running).next_check.map(|id| id.time()), Some(now + Duration::from_secs(60)));
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        running.enqueue_msg(
+            &stage_ref,
+            [ResolverReloadMsg::Arm { candidate: name.clone(), after: Duration::from_secs(125) }],
+        );
+        running.run(Run { time: TimeAdvance::Until(now), externals: Externals::Resolve });
+        assert_eq!(latest(&running).next_check.map(|id| id.time()), Some(now + Duration::from_secs(125)));
+
+        running.run(Run { time: TimeAdvance::Until(now + Duration::from_secs(60)), externals: Externals::Resolve });
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+        running.run(Run { time: TimeAdvance::Until(now + Duration::from_secs(125)), externals: Externals::Resolve });
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(latest(&running).dues.is_empty());
+        assert!(latest(&running).next_check.is_none());
+    }
+
+    #[test]
+    fn two_names_share_one_check() {
+        let first = amaru_kernel::PeerCandidate::host("a.example".parse().unwrap(), 3001);
+        let second = amaru_kernel::PeerCandidate::host("b.example".parse().unwrap(), 3001);
+        let _guards = [
+            amaru_pure_stage::register_data_deserializer::<ResolverReload>().boxed(),
+            amaru_pure_stage::register_data_deserializer::<ResolverReloadMsg>().boxed(),
+            amaru_pure_stage::register_effect_deserializer::<ResolvePeerCandidate>().boxed(),
+        ];
+        let rt = tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        let mut network = amaru_pure_stage::simulation::SimulationBuilder::default()
+            .with_trace_buffer(TraceBuffer::new_shared(100, 1_000_000))
+            .with_epoch_clock();
+        let stage_ref = network.stage("resolver_reload", stage);
+        let stage_ref = network.wire_up(stage_ref, ResolverReload::default());
+        let mut running = network.run(rt.handle());
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        running.override_external_effect::<ResolvePeerCandidate>(usize::MAX, move |effect| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            OverrideResult::handled(crate::performance::ResolvePeerCandidateResult {
+                candidate: effect.candidate.clone(),
+                origin: PeerSource::Static,
+                peer: None,
+                failure: Some(amaru_ouroboros::LookupClass::Other),
+                recheck_after: None,
+            })
+        });
+
+        let now = running.now();
+        running.enqueue_msg(
+            &stage_ref,
+            [
+                ResolverReloadMsg::Arm { candidate: first.clone(), after: Duration::from_secs(60) },
+                ResolverReloadMsg::Arm { candidate: second.clone(), after: Duration::from_secs(125) },
+            ],
+        );
+        running.run(Run { time: TimeAdvance::Until(now), externals: Externals::Resolve });
+        let state = latest(&running);
+        assert_eq!(state.dues.len(), 2);
+        assert_eq!(state.next_check.map(|id| id.time()), Some(now + Duration::from_secs(60)));
+
+        running.run(Run { time: TimeAdvance::Until(now + Duration::from_secs(60)), externals: Externals::Resolve });
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let state = latest(&running);
+        assert!(!state.dues.contains_key(&first));
+        assert!(state.dues.contains_key(&second));
+        assert_eq!(state.next_check.map(|id| id.time()), Some(now + Duration::from_secs(125)));
+
+        running.run(Run { time: TimeAdvance::Until(now + Duration::from_secs(125)), externals: Externals::Resolve });
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        assert!(latest(&running).dues.is_empty());
     }
 
     #[test]

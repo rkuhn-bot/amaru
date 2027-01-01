@@ -2292,6 +2292,44 @@ fn a_note_dial_while_the_socket_is_inbound_does_not_become_the_dial_source() {
 }
 
 #[test]
+fn a_moved_static_name_keeps_the_old_bearer_scored_on_that_name() {
+    let host = PeerCandidate::host("relay.example".parse().unwrap(), 3001);
+    let first = Peer::for_test(3001);
+    let second = Peer::for_test(3002);
+    let first_key = PeerCandidate::from(first);
+    let (writer, reader) = PeerResolutions::new();
+    writer.record(host.clone(), vec![(0, first)]);
+    let mut peers = PeerPerformance::new();
+    peers.bind_resolutions(reader);
+    peers.note_dial(crate::performance::PeerSource::Static, &host, first, t(0));
+    let at = observed(1, 0);
+    let (id, _) = conn_ids();
+    peers.record_connection_established(
+        ConnectionRecord {
+            peer: first,
+            conn_id: id,
+            direction: ConnectionDirection::Outbound,
+            full_duplex: false,
+            advertisable: true,
+            local_use: MiniProtocolUse::None,
+            remote_initiators: RemoteInitiators::default(),
+            established_at: at,
+        },
+        at,
+    );
+    writer.record(host.clone(), vec![(0, second)]);
+    peers.record_header_announcement(first, tip(1, 1), None, t(2));
+    assert!(peers.peer_covers_fragment(first, &[hash(1)]));
+    assert!(!peers.peer_covers_fragment(second, &[hash(1)]));
+    assert_eq!(peers.scores(&host).header_lag_ewma, Some(Duration::ZERO));
+    peers.record_connection_closed(&first_key, id, CloseReason::BearerEnded, observed(3, 0));
+    assert!(peers.share_flags(&host).is_some_and(|flags| flags.ever_connected));
+    assert!(peers.share_flags(&first_key).is_none_or(|flags| !flags.ever_connected));
+    assert!(peers.scores(&host).last_change.is_some());
+    assert!(peers.scores(&first_key).last_change.is_none());
+}
+
+#[test]
 fn a_static_name_does_not_add_its_resolved_socket_to_a_share_reply() {
     let host = PeerCandidate::host("relay.example".parse().unwrap(), 3001);
     let resolved = Peer::for_test(3001);

@@ -16,8 +16,9 @@
 //!
 //! The forward row is the resolver's ordered `(priority, address)` list, kept
 //! in the order it was returned. The inverse row is the set of candidates that
-//! currently list that address. An empty resolution does not clear a previous
-//! success: lookup failure and an empty answer are not distinguished.
+//! currently list that address. An empty resolution clears that candidate.
+//! A lookup failure does not call this with an empty list, so the previous
+//! addresses stay.
 //!
 //! Each candidate also stores when it last resolved and, after a failure, the
 //! instant until which selection leaves it alone. Those fields sit beside the
@@ -78,6 +79,8 @@ impl ResolutionTime {
 struct EntryState {
     resolved_at: Option<ResolutionTime>,
     failed_until: Option<ResolutionTime>,
+    valid_until: Option<ResolutionTime>,
+    previous_wait: Option<Duration>,
 }
 
 #[derive(Debug, Default)]
@@ -90,6 +93,7 @@ struct Table {
 impl Table {
     fn record(&mut self, candidate: PeerCandidate, alternatives: Vec<(u16, Peer)>) {
         if alternatives.is_empty() {
+            self.clear(&candidate);
             return;
         }
         let new_peers: BTreeSet<Peer> = alternatives.iter().map(|(_, peer)| *peer).collect();
@@ -115,6 +119,32 @@ impl Table {
         }
     }
 
+    fn clear(&mut self, candidate: &PeerCandidate) {
+        let Some(previous) = self.forward.remove(candidate) else {
+            return;
+        };
+        for (_, peer) in previous {
+            let remove_peer = {
+                let Some(names) = self.inverse.get_mut(&peer) else {
+                    continue;
+                };
+                names.remove(candidate);
+                names.is_empty()
+            };
+            if remove_peer {
+                self.inverse.remove(&peer);
+            }
+        }
+    }
+
+    fn note_valid_until(&mut self, candidate: PeerCandidate, until: ResolutionTime) {
+        self.entries.entry(candidate).or_default().valid_until = Some(until);
+    }
+
+    fn note_wait(&mut self, candidate: PeerCandidate, wait: Duration) {
+        self.entries.entry(candidate).or_default().previous_wait = Some(wait);
+    }
+
     fn note_resolved(&mut self, candidate: PeerCandidate, at: ResolutionTime) {
         self.entries.entry(candidate).or_default().resolved_at = Some(at);
     }
@@ -128,7 +158,10 @@ impl Table {
             if entry.failed_until.is_some_and(|until| !until.is_after(now)) {
                 entry.failed_until = None;
             }
-            entry.resolved_at.is_some() || entry.failed_until.is_some()
+            entry.resolved_at.is_some()
+                || entry.failed_until.is_some()
+                || entry.valid_until.is_some()
+                || entry.previous_wait.is_some()
         });
     }
 
@@ -141,6 +174,14 @@ impl Table {
 
     fn resolved_at(&self, candidate: &PeerCandidate) -> Option<ResolutionTime> {
         self.entries.get(candidate).and_then(|entry| entry.resolved_at)
+    }
+
+    fn valid_until(&self, candidate: &PeerCandidate) -> Option<ResolutionTime> {
+        self.entries.get(candidate).and_then(|entry| entry.valid_until)
+    }
+
+    fn previous_wait(&self, candidate: &PeerCandidate) -> Option<Duration> {
+        self.entries.get(candidate).and_then(|entry| entry.previous_wait)
     }
 }
 
@@ -156,9 +197,9 @@ pub struct PeerResolutions {
 
 /// Updates the mapping created with it.
 ///
-/// `record` replaces one candidate's alternatives. An empty list keeps the
-/// previous successful row. The installed value is not placed in the resource
-/// map under this type.
+/// `record` replaces one candidate's alternatives. An empty list clears that
+/// candidate. The installed value is not placed in the resource map under this
+/// type.
 #[derive(Debug)]
 pub struct ResolutionsWriter {
     table: Arc<Mutex<Table>>,
@@ -193,16 +234,37 @@ impl PeerResolutions {
     pub fn resolved_at(&self, candidate: &PeerCandidate) -> Option<ResolutionTime> {
         self.table.lock().resolved_at(candidate)
     }
+
+    /// When the stored answer stops being current.
+    pub fn valid_until(&self, candidate: &PeerCandidate) -> Option<ResolutionTime> {
+        self.table.lock().valid_until(candidate)
+    }
+
+    /// Wait applied after the previous failed lookup.
+    pub fn previous_wait(&self, candidate: &PeerCandidate) -> Option<Duration> {
+        self.table.lock().previous_wait(candidate)
+    }
 }
 
 impl ResolutionsWriter {
     /// Replace `candidate`'s alternatives and update the inverse.
     ///
-    /// An empty `alternatives` leaves the previous row in place. A non-empty
-    /// list is stored as given: priorities are not re-sorted, and duplicate
-    /// addresses are kept. The inverse is the set difference of the addresses.
+    /// An empty `alternatives` removes the row and its inverse entries. A
+    /// non-empty list is stored as given: priorities are not re-sorted, and
+    /// duplicate addresses are kept. The inverse is the set difference of the
+    /// addresses.
     pub fn record(&self, candidate: PeerCandidate, alternatives: Vec<(u16, Peer)>) {
         self.table.lock().record(candidate, alternatives);
+    }
+
+    /// Remember how long this answer stays current.
+    pub fn note_valid_until(&self, candidate: PeerCandidate, until: ResolutionTime) {
+        self.table.lock().note_valid_until(candidate, until);
+    }
+
+    /// Remember the wait used after the previous lookup failure.
+    pub fn note_wait(&self, candidate: PeerCandidate, wait: Duration) {
+        self.table.lock().note_wait(candidate, wait);
     }
 
     /// Remember that `candidate` resolved at `at`.
@@ -284,7 +346,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_resolution_keeps_the_previous_alternatives() {
+    fn empty_resolution_clears_the_previous_alternatives() {
         let (writer, reader) = PeerResolutions::new();
         let relay = host("relay.example", 3001);
         let peer = Peer::for_test(4001);
@@ -296,8 +358,8 @@ mod tests {
         writer.record(relay.clone(), vec![(0, peer), (0, peer)]);
         writer.record(relay.clone(), Vec::new());
 
-        assert_eq!(reader.alternatives(&relay), vec![(0, peer), (0, peer)]);
-        assert_eq!(reader.names_of(&peer), BTreeSet::from([relay]));
+        assert!(reader.alternatives(&relay).is_empty());
+        assert!(reader.names_of(&peer).is_empty());
     }
 
     #[test]
@@ -310,7 +372,6 @@ mod tests {
 
         writer.record(relay.clone(), vec![(0, peer)]);
         writer.note_failed(relay.clone(), until);
-        writer.record(relay.clone(), Vec::new());
         writer.note_resolved(relay.clone(), now);
 
         assert_eq!(reader.alternatives(&relay), vec![(0, peer)]);
