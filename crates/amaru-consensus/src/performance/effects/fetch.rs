@@ -33,11 +33,7 @@ impl Performance {
     ///
     /// The first ask of a peer is kept. A later ask of a different peer, as in a staggered retry,
     /// records its own time.
-    pub fn record_peers_asked(
-        hashes: Vec<HeaderHash>,
-        peers: Vec<PeerCandidate>,
-        at: Instant,
-    ) -> RecordPeersAskedEffect {
+    pub fn record_peers_asked(hashes: Vec<HeaderHash>, peers: Vec<Peer>, at: Instant) -> RecordPeersAskedEffect {
         RecordPeersAskedEffect { hashes, peers, at }
     }
 
@@ -45,7 +41,7 @@ impl Performance {
         RecordBlocksRequestedEffect { hashes, requested_at }
     }
 
-    pub fn record_fetch_failure(peers: Vec<PeerCandidate>, at: Instant) -> RecordFetchFailureEffect {
+    pub fn record_fetch_failure(peers: Vec<Peer>, at: Instant) -> RecordFetchFailureEffect {
         RecordFetchFailureEffect { peers, at }
     }
 
@@ -69,7 +65,7 @@ impl Performance {
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RecordPeersAskedEffect {
     pub(crate) hashes: Vec<HeaderHash>,
-    pub(crate) peers: Vec<PeerCandidate>,
+    pub(crate) peers: Vec<Peer>,
     pub(crate) at: Instant,
 }
 
@@ -109,7 +105,7 @@ impl ExternalEffectAPI for RecordBlocksRequestedEffect {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RecordFetchFailureEffect {
-    pub(crate) peers: Vec<PeerCandidate>,
+    pub(crate) peers: Vec<Peer>,
     pub(crate) at: Instant,
 }
 

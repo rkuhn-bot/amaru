@@ -18,7 +18,7 @@
 
 use std::time::Duration;
 
-use amaru_kernel::PeerCandidate;
+use amaru_kernel::{Peer, PeerCandidate};
 use amaru_pure_stage::{BoxFuture, DurationDist, ExternalEffectAPI, Instant, Resources, SendData};
 
 use super::{enqueue, require_perf};
@@ -47,7 +47,7 @@ impl Performance {
         RecordConnectionFailureEffect { peer, at }
     }
 
-    pub fn clear_peer_availability(peer: PeerCandidate) -> ClearPeerAvailabilityEffect {
+    pub fn clear_peer_availability(peer: Peer) -> ClearPeerAvailabilityEffect {
         ClearPeerAvailabilityEffect { peer }
     }
 
@@ -115,7 +115,7 @@ impl ExternalEffectAPI for RecordConnectionFailureEffect {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ClearPeerAvailabilityEffect {
-    pub(crate) peer: PeerCandidate,
+    pub(crate) peer: Peer,
 }
 
 impl ExternalEffectAPI for ClearPeerAvailabilityEffect {

@@ -968,7 +968,7 @@ fn header_received_and_peer_claim_are_independent_maps() {
     let alice = peer("alice");
 
     peers.record_header_announcement(socket(&alice), tip(1, 1), None, t(1));
-    headers.apply_header_received(&alice, tip(1, 1), t(1), 1_000, Duration::ZERO, false);
+    headers.apply_header_received(&socket(&alice), tip(1, 1), t(1), 1_000, Duration::ZERO, false);
 
     assert_eq!(headers.lifecycle_count(), 1);
     assert!(peers.peer_covers_fragment(socket(&alice), &[hash(1)]));
@@ -981,9 +981,9 @@ fn first_header_announcer_peer_is_retained() {
     let alice = peer("alice");
     let bob = peer("bob");
 
-    headers.apply_header_received(&alice, tip(1, 1), t(1), 1_000, Duration::ZERO, false);
+    headers.apply_header_received(&socket(&alice), tip(1, 1), t(1), 1_000, Duration::ZERO, false);
     // Later announcer must not overwrite the first peer or slot interval.
-    headers.apply_header_received(&bob, tip(1, 1), t(2), 9_999, Duration::ZERO, false);
+    headers.apply_header_received(&socket(&bob), tip(1, 1), t(2), 9_999, Duration::ZERO, false);
 
     assert_eq!(headers.first_announcer(&hash(1)), Some(socket(&alice)));
     assert_eq!(headers.slot_start_to_header_micros(&hash(1)), Some(1_000));
@@ -993,9 +993,10 @@ fn first_header_announcer_peer_is_retained() {
 fn blocks_requested_and_downloaded_then_valid_closes_lifecycle() {
     let mut headers = HeaderPerformance::new();
     let alice = peer("alice");
-    headers.apply_header_received(&alice, tip(1, 1), t(1), 500, Duration::from_micros(999_500), false);
+    headers.apply_header_received(&socket(&alice), tip(1, 1), t(1), 500, Duration::from_micros(999_500), false);
     headers.apply_blocks_requested(&[hash(1)], t(2));
-    let received = headers.apply_block_downloaded(&alice, &hash(1), BlockHeight::from(1), Slot::from(1), 100, t(3));
+    let received =
+        headers.apply_block_downloaded(&socket(&alice), &hash(1), BlockHeight::from(1), Slot::from(1), 100, t(3));
     assert!(matches!(
         &received[..],
         [
@@ -1033,10 +1034,12 @@ fn block_delay_is_measured_on_the_first_body(
 ) {
     let mut headers = HeaderPerformance::new();
     let alice = peer("alice");
-    headers.apply_header_received(&alice, tip(1, 1), t(1), slot_start_to_header, slot_onset, false);
+    headers.apply_header_received(&socket(&alice), tip(1, 1), t(1), slot_start_to_header, slot_onset, false);
     let delays: Vec<u64> = downloads
         .iter()
-        .flat_map(|at| headers.apply_block_downloaded(&alice, &hash(1), BlockHeight::from(1), Slot::from(1), 100, *at))
+        .flat_map(|at| {
+            headers.apply_block_downloaded(&socket(&alice), &hash(1), BlockHeight::from(1), Slot::from(1), 100, *at)
+        })
         .filter_map(|event| {
             if let super::HeaderTelemetry::BlockDelay { delay_micros, .. } = event { Some(delay_micros) } else { None }
         })
@@ -1047,7 +1050,7 @@ fn block_delay_is_measured_on_the_first_body(
 #[test]
 fn fork_started_and_closed_on_valid_block() {
     let mut headers = HeaderPerformance::new();
-    headers.apply_header_received(&peer("alice"), tip(1, 1), t(1), 0, Duration::ZERO, false);
+    headers.apply_header_received(&socket(&peer("alice")), tip(1, 1), t(1), 0, Duration::ZERO, false);
     assert!(headers.apply_fork_started(tip(1, 1), t(1)).is_empty());
     assert!(headers.has_fork_switch(&hash(1)));
     let telemetry = headers.apply_block_valid(&hash(1), BlockHeight::from(1), Slot::from(1), t(2), false);
@@ -1058,7 +1061,7 @@ fn fork_started_and_closed_on_valid_block() {
 #[test]
 fn slot_start_metric_omitted_while_syncing() {
     let mut headers = HeaderPerformance::new();
-    headers.apply_header_received(&peer("alice"), tip(1, 1), t(1), 42_000, Duration::ZERO, false);
+    headers.apply_header_received(&socket(&peer("alice")), tip(1, 1), t(1), 42_000, Duration::ZERO, false);
     let telemetry = headers.apply_block_valid(&hash(1), BlockHeight::from(1), Slot::from(1), t(2), true);
     assert_eq!(headers.lifecycle_count(), 0);
     assert!(matches!(
@@ -1075,21 +1078,20 @@ fn slot_start_metric_omitted_while_syncing() {
 fn announcement_logs_three_peers_and_deliveries_keep_arrival_order() {
     let mut headers = HeaderPerformance::new();
     let peers: Vec<Peer> = (1..=4).map(|port| Peer::for_test(3000 + port)).collect();
-    let keys: Vec<PeerCandidate> = peers.iter().copied().map(PeerCandidate::from).collect();
-    let announced: Vec<_> = keys
+    let announced: Vec<_> = peers
         .iter()
         .flat_map(|peer| headers.apply_header_received(peer, tip(1, 1), t(1), 0, Duration::ZERO, false))
         .collect();
     assert_eq!(announced.len(), 3);
     assert!(matches!(&announced[0], super::HeaderTelemetry::Announced { rank: 1, peer, .. } if *peer == peers[0]));
     assert!(matches!(&announced[2], super::HeaderTelemetry::Announced { rank: 3, peer, .. } if *peer == peers[2]));
-    assert!(headers.apply_header_received(&keys[0], tip(1, 1), t(2), 0, Duration::ZERO, false).is_empty());
+    assert!(headers.apply_header_received(&peers[0], tip(1, 1), t(2), 0, Duration::ZERO, false).is_empty());
 
-    let first = headers.apply_block_downloaded(&keys[2], &hash(1), BlockHeight::from(1), Slot::from(1), 100, t(3));
+    let first = headers.apply_block_downloaded(&peers[2], &hash(1), BlockHeight::from(1), Slot::from(1), 100, t(3));
     assert!(
-        headers.apply_block_downloaded(&keys[2], &hash(1), BlockHeight::from(1), Slot::from(1), 100, t(4)).is_empty()
+        headers.apply_block_downloaded(&peers[2], &hash(1), BlockHeight::from(1), Slot::from(1), 100, t(4)).is_empty()
     );
-    let second = headers.apply_block_downloaded(&keys[0], &hash(1), BlockHeight::from(1), Slot::from(1), 100, t(5));
+    let second = headers.apply_block_downloaded(&peers[0], &hash(1), BlockHeight::from(1), Slot::from(1), 100, t(5));
     assert!(matches!(
         &first[..],
         [
@@ -1111,40 +1113,44 @@ fn already_stored_header_does_not_open_a_rank_one_announcement() {
     let alice = peer("alice");
     let bob = peer("bob");
 
-    let first = headers.apply_header_received(&alice, tip(1, 1), t(1), 1_000, Duration::ZERO, false);
+    let first = headers.apply_header_received(&socket(&alice), tip(1, 1), t(1), 1_000, Duration::ZERO, false);
     assert!(matches!(&first[..], [super::HeaderTelemetry::Announced { rank: 1, .. }]));
 
     // A later peer extends the open list and leaves the first announcer's interval in place.
-    let second = headers.apply_header_received(&bob, tip(1, 1), t(2), 9_000, Duration::ZERO, true);
+    let second = headers.apply_header_received(&socket(&bob), tip(1, 1), t(2), 9_000, Duration::ZERO, true);
     assert!(matches!(&second[..], [super::HeaderTelemetry::Announced { rank: 2, peer, .. }] if *peer == socket(&bob)));
     assert_eq!(headers.first_announcer(&hash(1)), Some(socket(&alice)));
     assert_eq!(headers.slot_start_to_header_micros(&hash(1)), Some(1_000));
 
     headers.apply_block_valid(&hash(1), BlockHeight::from(1), Slot::from(1), t(3), false);
     assert!(
-        headers.apply_header_received(&peer("carol"), tip(1, 1), t(4), 1, Duration::ZERO, true).is_empty(),
+        headers.apply_header_received(&socket(&peer("carol")), tip(1, 1), t(4), 1, Duration::ZERO, true).is_empty(),
         "an adopted header is not announced again"
     );
-    assert!(headers.apply_header_received(&peer("dave"), tip(1, 1), t(4), 1, Duration::ZERO, false).is_empty());
+    assert!(
+        headers.apply_header_received(&socket(&peer("dave")), tip(1, 1), t(4), 1, Duration::ZERO, false).is_empty()
+    );
     headers.apply_prune_below(BlockHeight::from(2), t(5));
-    assert!(headers.apply_header_received(&peer("carol"), tip(1, 1), t(5), 1, Duration::ZERO, true).is_empty());
+    assert!(
+        headers.apply_header_received(&socket(&peer("carol")), tip(1, 1), t(5), 1, Duration::ZERO, true).is_empty()
+    );
     assert_eq!(headers.lifecycle_count(), 0);
 
     // A stored header this node never collected announcers for stays silent.
-    assert!(headers.apply_header_received(&alice, tip(9, 9), t(6), 1, Duration::ZERO, true).is_empty());
+    assert!(headers.apply_header_received(&socket(&alice), tip(9, 9), t(6), 1, Duration::ZERO, true).is_empty());
     assert_eq!(headers.lifecycle_count(), 0);
 }
 
 #[test]
 fn block_requested_omits_identity_until_a_header_is_known() {
     let mut headers = HeaderPerformance::new();
-    let asked = headers.apply_peers_asked(&[hash(1)], &[peer("alice")], t(1));
+    let asked = headers.apply_peers_asked(&[hash(1)], &[socket(&peer("alice"))], t(1));
     assert!(matches!(&asked[..], [super::HeaderTelemetry::Requested { slot: None, block_height: None, .. }]));
 
-    headers.apply_header_received(&peer("alice"), tip(1, 1), t(2), 0, Duration::ZERO, false);
-    let later = headers.apply_peers_asked(&[hash(2)], &[peer("alice")], t(3));
+    headers.apply_header_received(&socket(&peer("alice")), tip(1, 1), t(2), 0, Duration::ZERO, false);
+    let later = headers.apply_peers_asked(&[hash(2)], &[socket(&peer("alice"))], t(3));
     assert!(matches!(&later[..], [super::HeaderTelemetry::Requested { slot: None, block_height: None, .. }]));
-    let known = headers.apply_peers_asked(&[hash(1)], &[peer("alice")], t(3));
+    let known = headers.apply_peers_asked(&[hash(1)], &[socket(&peer("alice"))], t(3));
     assert!(matches!(&known[..], [super::HeaderTelemetry::Requested { slot: Some(1), block_height: Some(1), .. }]));
 }
 
@@ -1155,20 +1161,21 @@ fn blockperf_latencies_follow_slot_onset_and_the_peer_who_was_asked() {
     let bob = peer("bob");
     let onset = Duration::from_millis(500);
 
-    let announced = headers.apply_header_received(&alice, tip(1, 1), t(1), 500_000, onset, false);
+    let announced = headers.apply_header_received(&socket(&alice), tip(1, 1), t(1), 500_000, onset, false);
     assert!(matches!(&announced[..], [super::HeaderTelemetry::Announced { slot_latency_ms: Some(500), rank: 1, .. }]));
-    let later = headers.apply_header_received(&bob, tip(1, 1), t(2), 0, onset, true);
+    let later = headers.apply_header_received(&socket(&bob), tip(1, 1), t(2), 0, onset, true);
     assert!(matches!(&later[..], [super::HeaderTelemetry::Announced { slot_latency_ms: Some(1_500), rank: 2, .. }]));
 
-    let asked = headers.apply_peers_asked(&[hash(1)], std::slice::from_ref(&alice), t(3));
+    let asked = headers.apply_peers_asked(&[hash(1)], std::slice::from_ref(&socket(&alice)), t(3));
     assert!(matches!(
         &asked[..],
         [super::HeaderTelemetry::Requested { slot: Some(1), block_height: Some(1), slot_latency_ms: Some(2_500), .. }]
     ));
     // A repeat ask does not move Alice's request time. Bob is a later, staggered ask.
-    headers.apply_peers_asked(&[hash(1)], &[alice.clone(), bob.clone()], t(4));
+    headers.apply_peers_asked(&[hash(1)], &[socket(&alice), socket(&bob)], t(4));
 
-    let from_alice = headers.apply_block_downloaded(&alice, &hash(1), BlockHeight::from(1), Slot::from(1), 100, t(5));
+    let from_alice =
+        headers.apply_block_downloaded(&socket(&alice), &hash(1), BlockHeight::from(1), Slot::from(1), 100, t(5));
     assert!(matches!(
         &from_alice[..],
         [
@@ -1181,7 +1188,8 @@ fn blockperf_latencies_follow_slot_onset_and_the_peer_who_was_asked() {
             super::HeaderTelemetry::BlockDelay { delay_micros: 4_500_000, .. },
         ]
     ));
-    let from_bob = headers.apply_block_downloaded(&bob, &hash(1), BlockHeight::from(1), Slot::from(1), 100, t(5));
+    let from_bob =
+        headers.apply_block_downloaded(&socket(&bob), &hash(1), BlockHeight::from(1), Slot::from(1), 100, t(5));
     assert!(matches!(&from_bob[..], [super::HeaderTelemetry::Received { fetch_latency_ms: Some(1_000), rank: 2, .. }]));
 
     let adopted = headers.apply_block_valid(&hash(1), BlockHeight::from(1), Slot::from(1), t(6), false);
@@ -1191,8 +1199,8 @@ fn blockperf_latencies_follow_slot_onset_and_the_peer_who_was_asked() {
 #[test]
 fn prune_below_closes_open_lifecycles_as_pruned() {
     let mut headers = HeaderPerformance::new();
-    headers.apply_header_received(&peer("alice"), tip(1, 1), t(1), 0, Duration::ZERO, false);
-    headers.apply_header_received(&peer("alice"), tip(5, 5), t(2), 0, Duration::ZERO, false);
+    headers.apply_header_received(&socket(&peer("alice")), tip(1, 1), t(1), 0, Duration::ZERO, false);
+    headers.apply_header_received(&socket(&peer("alice")), tip(5, 5), t(2), 0, Duration::ZERO, false);
     assert_eq!(headers.lifecycle_count(), 2);
     let pruned = headers.apply_prune_below(BlockHeight::from(5), t(3));
     assert_eq!(headers.lifecycle_count(), 1);
@@ -1215,7 +1223,7 @@ fn effect_constructors_mutate_resource_via_run() {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
 
     let alice = peer("alice");
-    let effect = Performance::record_intersection(alice.clone(), tip(7, 7), None, t(1));
+    let effect = Performance::record_intersection(socket(&alice), tip(7, 7), None, t(1));
     let _ = rt.block_on(Box::new(effect).run(resources.clone()));
 
     let select_effect = Performance::select_peers_for_fetch(select(vec![hash(7)], 5));
@@ -1301,26 +1309,14 @@ fn capture_blockperf(filter: &str, live: bool) -> String {
         let point = tip(9, 4);
         let peers: Vec<Peer> = (1..=4).map(|port| Peer::for_test(3000 + port)).collect();
         for peer in &peers {
-            let effect = Performance::record_header_announcement(
-                PeerCandidate::from(*peer),
-                point,
-                None,
-                t(1),
-                0,
-                Duration::ZERO,
-                false,
-            );
+            let effect = Performance::record_header_announcement(*peer, point, None, t(1), 0, Duration::ZERO, false);
             rt.block_on(Box::new(effect).run(resources.clone()));
         }
-        let asked = Performance::record_peers_asked(
-            vec![body],
-            peers[..2].iter().copied().map(PeerCandidate::from).collect(),
-            t(2),
-        );
+        let asked = Performance::record_peers_asked(vec![body], peers[..2].to_vec(), t(2));
         rt.block_on(Box::new(asked).run(resources.clone()));
         for peer in [peers[1], peers[0]] {
             let effect = Performance::record_block_delivery(
-                PeerCandidate::from(peer),
+                peer,
                 body,
                 BlockHeight::from(4),
                 point.slot(),
@@ -2055,7 +2051,7 @@ fn instrumented_worker_queue_wait() {
     let (header_tx, header_rx) = oneshot::channel();
     perf.submit(PerformanceOp::Peer(PeerOp::RecordHeaderAnnouncement {
         effect: RecordHeaderAnnouncementEffect {
-            peer: announcer.clone(),
+            peer: socket(&announcer),
             header: tip(1, 1),
             parent: None,
             at: t(2),
