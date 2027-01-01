@@ -14,6 +14,7 @@
 
 use std::{collections::VecDeque, time::Instant};
 
+use amaru_kernel::PeerCandidate;
 use amaru_observability::amaru::protocols;
 
 use super::exponential_moving_average::ExponentialMovingAverage;
@@ -254,8 +255,16 @@ impl PeerState {
         self.adopt_block.mean()
     }
 
-    /// Name to show beside the socket address, if this peer came from a Host/SRV candidate.
+    /// Name to show beside the socket, when this connection was dialled from a host or SRV name.
+    ///
+    /// A socket candidate is the address itself and is not shown. The kind comes from parsing
+    /// the candidate, so a name is shown even when its text differs from the row address.
     pub fn candidate_label(&self) -> Option<&str> {
-        self.candidate.as_deref().filter(|candidate| *candidate != self.address)
+        self.candidate.as_deref().filter(|candidate| candidate_is_name(candidate))
     }
+}
+
+/// A host or SRV name. A socket candidate, and text that is not a candidate, are not labels.
+fn candidate_is_name(candidate: &str) -> bool {
+    candidate.parse::<PeerCandidate>().is_ok_and(|candidate| candidate.needs_resolution())
 }
