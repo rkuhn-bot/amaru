@@ -250,10 +250,14 @@ pub(crate) fn dispatch(
 fn dispatch_peer(peers: &mut PeerPerformance, headers: &mut HeaderPerformance, op: PeerOp) {
     match op {
         PeerOp::RecordIntersection { effect } => {
-            peers.record_intersection(&effect.peer, effect.current, effect.parent, effect.at);
+            if let Some(peer) = effect.peer.as_peer() {
+                peers.record_intersection(peer, effect.current, effect.parent, effect.at);
+            }
         }
         PeerOp::RecordHeaderAnnouncement { effect, reply } => {
-            peers.record_header_announcement(&effect.peer, effect.header, effect.parent, effect.at);
+            if let Some(peer) = effect.peer.as_peer() {
+                peers.record_header_announcement(peer, effect.header, effect.parent, effect.at);
+            }
             let telemetry = headers.apply_header_received(
                 &effect.peer,
                 effect.header,
@@ -265,15 +269,17 @@ fn dispatch_peer(peers: &mut PeerPerformance, headers: &mut HeaderPerformance, o
             let _ = reply.send(telemetry);
         }
         PeerOp::RecordBlockDelivery { effect, reply } => {
-            peers.record_block_delivery(
-                &effect.peer,
-                effect.hash,
-                effect.height,
-                effect.parent,
-                effect.at,
-                effect.response,
-                effect.bytes,
-            );
+            if let Some(peer) = effect.peer.as_peer() {
+                peers.record_block_delivery(
+                    peer,
+                    effect.hash,
+                    effect.height,
+                    effect.parent,
+                    effect.at,
+                    effect.response,
+                    effect.bytes,
+                );
+            }
             let telemetry = headers.apply_block_downloaded(
                 &effect.peer,
                 &effect.hash,
@@ -297,7 +303,9 @@ fn dispatch_peer(peers: &mut PeerPerformance, headers: &mut HeaderPerformance, o
             peers.record_connection_failure(&effect.peer, effect.at);
         }
         PeerOp::ClearPeerAvailability { effect } => {
-            peers.clear_availability(&effect.peer);
+            if let Some(peer) = effect.peer.as_peer() {
+                peers.clear_availability(peer);
+            }
         }
         PeerOp::PeerAdversarial { effect } => {
             peers.mark_adversarial(&effect.peer, effect.at);
@@ -307,7 +315,7 @@ fn dispatch_peer(peers: &mut PeerPerformance, headers: &mut HeaderPerformance, o
             let _ = reply.send(result);
         }
         PeerOp::PeerCoversFragment { effect, reply } => {
-            let result = peers.peer_covers_fragment(&effect.peer, &effect.need);
+            let result = effect.peer.as_peer().is_some_and(|peer| peers.peer_covers_fragment(peer, &effect.need));
             let _ = reply.send(result);
         }
         PeerOp::DirectClaimants { effect, reply } => {
@@ -361,7 +369,7 @@ fn dispatch_peer(peers: &mut PeerPerformance, headers: &mut HeaderPerformance, o
             let _ = reply.send(result);
         }
         PeerOp::NoteDial { effect } => {
-            peers.note_dial(effect.origin, &effect.candidate, &effect.peer, effect.at);
+            peers.note_dial(effect.origin, &effect.candidate, effect.peer, effect.at);
         }
         PeerOp::SharedContains { effect, reply } => {
             let result = peers.shared_contains(&effect.peer);
@@ -372,7 +380,9 @@ fn dispatch_peer(peers: &mut PeerPerformance, headers: &mut HeaderPerformance, o
             let _ = reply.send(result);
         }
         PeerOp::RecordRollback { effect } => {
-            peers.record_rollback(&effect.peer, effect.point, effect.parent, effect.at);
+            if let Some(peer) = effect.peer.as_peer() {
+                peers.record_rollback(peer, effect.point, effect.parent, effect.at);
+            }
         }
         PeerOp::RecordConnectionEstablished { conn, at, reply } => {
             peers.record_connection_established(conn, at);

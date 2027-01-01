@@ -95,14 +95,12 @@ pub struct OutboundCandidateInput {
     pub score: OutboundScoreInput,
 }
 
-/// How a candidate's outbound weight is derived. Mirrors the three branches of the worker lookup.
+/// How a candidate's outbound weight is derived. Mirrors the two branches of the worker lookup.
 #[derive(Clone, Debug, PartialEq)]
 pub enum OutboundScoreInput {
-    /// Host or SRV name with no resolved address yet.
-    Unresolved,
-    /// Resolved address that has no performance row.
+    /// Candidate with no performance row.
     NoRow,
-    /// Resolved address with a performance row.
+    /// Candidate with a performance row.
     Observed {
         scores: PeerScores,
         malus: f64,
@@ -208,26 +206,19 @@ impl PeerPerformance {
     }
 
     fn score_input(&self, candidate: &PeerCandidate) -> OutboundScoreInput {
-        let key = if candidate.as_peer().is_some() {
-            candidate.clone()
-        } else {
-            match self.last_peer.get(candidate).copied() {
-                Some(peer) => PeerCandidate::from(peer),
-                None => return OutboundScoreInput::Unresolved,
-            }
-        };
-        let Some(state) = self.peers.get(&key) else {
+        let Some(state) = self.peers.get(candidate) else {
             return OutboundScoreInput::NoRow;
         };
         // Fresh / unknown to Performance: no successful handshake yet and no scores
         // or tip activity. Failure-only stubs set `last_change` (and malus) so they
         // do not receive the never-connected exploration bonus.
-        let never_connected = !state.ever_connected && state.scores.last_change.is_none() && state.tips.is_empty();
+        let never_connected =
+            !state.ever_connected && state.scores.last_change.is_none() && !self.candidate_has_tips(candidate);
         OutboundScoreInput::Observed {
             scores: state.scores.clone(),
             malus: state.malus,
             malus_as_of: state.malus_as_of,
-            half_life: self.half_life_for(&key),
+            half_life: self.half_life_for(candidate),
             never_connected,
         }
     }
@@ -314,7 +305,7 @@ fn take_from_source(
 
 fn outbound_weight(input: &OutboundScoreInput, now: Instant) -> (f64, f64) {
     let score = match input {
-        OutboundScoreInput::Unresolved | OutboundScoreInput::NoRow => NEVER_CONNECTED_BONUS,
+        OutboundScoreInput::NoRow => NEVER_CONNECTED_BONUS,
         OutboundScoreInput::Observed { scores, malus, malus_as_of, half_life, never_connected } => {
             let malus = malus_at(*malus, *malus_as_of, now, *half_life);
             let mut score = outbound_goodness(Some(scores)) - OUTBOUND_MALUS_LAMBDA * malus;

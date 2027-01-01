@@ -529,8 +529,7 @@ impl FetchBlocks {
         if need.is_empty() {
             return;
         }
-        let exclude: Vec<PeerCandidate> =
-            self.asked.union(&self.fetch_peers).copied().map(PeerCandidate::from).collect();
+        let exclude: Vec<Peer> = self.asked.union(&self.fetch_peers).copied().collect();
         let now = eff.clock().await;
         let selected = eff
             .external(Performance::select_peers_for_fetch(SelectPeersParams { need, max_peers: room, exclude, now }))

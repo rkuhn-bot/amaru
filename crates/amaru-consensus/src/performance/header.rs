@@ -28,12 +28,16 @@ use amaru_pure_stage::Instant;
 
 use super::{
     block_delay::{BlockDelayObservation, BlockDelayWindow},
-    peers::row_peer,
     spans::HeaderSpanBook,
 };
 
 /// How many distinct announcing peers are logged for one header hash.
 const LOGGED_ANNOUNCEMENTS: usize = 3;
+
+/// Socket named by a header row. Callers still pass a socket candidate.
+fn header_peer(peer: &PeerCandidate) -> Option<Peer> {
+    peer.as_peer()
+}
 
 /// Tracks the processing of headers to produce a single `perf.header.lifecycle` telemetry payload
 /// per header when its block reaches a terminal state (adopted, invalidated, abandoned, or pruned).
@@ -669,7 +673,7 @@ impl HeaderPerformance {
                 audience.adopted = true;
                 audience.slot.get_or_insert(slot);
                 (
-                    audience.delivered.first().map(row_peer),
+                    audience.delivered.first().and_then(header_peer),
                     audience.slot_onset.map(|onset| latency_since_onset(onset, now)),
                 )
             }
@@ -717,7 +721,7 @@ impl HeaderPerformance {
 
     /// First peer that announced `hash`, if tracked (tests / diagnostics).
     pub fn first_announcer(&self, hash: &HeaderHash) -> Option<Peer> {
-        self.lifecycles.get(hash).map(|lifecycle| row_peer(&lifecycle.peer))
+        self.lifecycles.get(hash).and_then(|lifecycle| header_peer(&lifecycle.peer))
     }
 
     /// Stage-computed slot-start interval for `hash`, if tracked (tests / diagnostics).
@@ -785,7 +789,7 @@ impl HeaderPerformance {
         let slot_latency_ms = audience.slot_onset.map(|onset| latency_since_onset(onset, at));
         Some(HeaderTelemetry::Announced {
             hash,
-            peer: row_peer(peer),
+            peer: header_peer(peer)?,
             rank,
             slot,
             block_height: height.as_u64(),
@@ -813,7 +817,7 @@ impl HeaderPerformance {
         let fetch_latency_ms = audience.asked_at.get(peer).map(|asked| since_ms(*asked, at));
         Some(HeaderTelemetry::Received {
             hash,
-            peer: row_peer(peer),
+            peer: header_peer(peer)?,
             rank,
             slot,
             block_height: height.as_u64(),
@@ -891,7 +895,7 @@ impl HeaderPerformance {
 
         vec![HeaderTelemetry::Lifecycle {
             hash: Some(*hash),
-            peer: Some(row_peer(&lifecycle.peer)),
+            peer: header_peer(&lifecycle.peer),
             outcome,
             error: None,
             slot_start_to_header_micros,

@@ -108,12 +108,12 @@ impl PeerPerformance {
     /// This is not a generic “forget”: a future erase-without-adversarial path would be a
     /// separate operation.
     pub fn mark_adversarial(&mut self, peer: &PeerCandidate, at: Instant) {
-        self.clear_peer_claims(peer);
+        let peer = &self.observation_candidate(peer);
+        self.clear_claims_attributed_to(peer);
         self.share_requests.remove(peer);
         let half_life = self.half_life_for(peer);
         {
             let state = self.peers.entry(peer.clone()).or_default();
-            state.tips.clear();
             state.scores = PeerScores::default();
             state.adversarial = true;
             state.stub_until = Some(at + BAN_STUB_GRACE);
@@ -127,13 +127,17 @@ impl PeerPerformance {
     /// Marks the peer as ever-connected (successful handshake). Connection-failure upserts do
     /// not set that flag.
     pub fn record_advertisability(&mut self, peer: &PeerCandidate, advertisable: bool, at: Instant) {
+        let candidate = self.observation_candidate(peer);
+        if let Some(socket) = peer.as_peer() {
+            self.share_facts.insert(socket, super::SocketShare { advertisable, candidate: candidate.clone() });
+        }
         {
-            let state = self.peers.entry(peer.clone()).or_default();
+            let state = self.peers.entry(candidate.clone()).or_default();
             state.ever_connected = true;
             state.advertisable = advertisable;
             state.scores.last_change = Some(at);
         }
-        self.note_activity(peer, at);
+        self.note_activity(&candidate, at);
     }
 
     /// Increment connection/protocol failure count and raise connection malus.
@@ -141,6 +145,7 @@ impl PeerPerformance {
     /// Upserts a reputation stub when needed, but does **not** set `ever_connected`.
     /// The write bumps the peer-view generation, so the next selection query is not skipped.
     pub fn record_connection_failure(&mut self, peer: &PeerCandidate, at: Instant) {
+        let peer = &self.observation_candidate(peer);
         let half_life = self.half_life_for(peer);
         {
             let state = self.peers.entry(peer.clone()).or_default();
