@@ -366,7 +366,7 @@ fn dispatch_peer(peers: &mut PeerPerformance, headers: &mut HeaderPerformance, o
             let _ = reply.send(result);
         }
         PeerOp::NoteDial { effect } => {
-            peers.note_dial(effect.origin, &effect.candidate, effect.peer, effect.at);
+            peers.note_dial(effect.origin, &effect.candidate, effect.peer, &effect.alternatives, effect.at);
         }
         PeerOp::ForgetDial { effect } => {
             peers.forget_dial(effect.peer);

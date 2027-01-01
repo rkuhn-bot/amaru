@@ -60,9 +60,10 @@ impl Performance {
         origin: crate::performance::PeerSource,
         candidate: PeerCandidate,
         peer: Peer,
+        alternatives: Vec<Peer>,
         at: Instant,
     ) -> NoteDialEffect {
-        NoteDialEffect { origin, candidate, peer, at }
+        NoteDialEffect { origin, candidate, peer, alternatives, at }
     }
 
     /// Drop the dial source recorded for `peer`. A dropped dial never connects, so no close removes it.
@@ -201,6 +202,7 @@ pub struct NoteDialEffect {
     pub(crate) origin: crate::performance::PeerSource,
     pub(crate) candidate: PeerCandidate,
     pub(crate) peer: Peer,
+    pub(crate) alternatives: Vec<Peer>,
     pub(crate) at: Instant,
 }
 
