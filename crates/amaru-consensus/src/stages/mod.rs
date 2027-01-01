@@ -18,6 +18,7 @@ pub mod fetch_blocks;
 pub mod forge_block;
 pub mod mempool;
 pub mod peer_selection;
+pub mod resolver_reload;
 pub mod select_chain;
 pub mod track_peers;
 pub mod validate_block;
