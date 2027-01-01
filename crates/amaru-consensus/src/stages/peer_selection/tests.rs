@@ -568,7 +568,7 @@ fn connect_and_close_between_ticks_resolves_on_the_next_round() {
 
     let mut prep = test_prep(&["2.2.2.2:2"]);
     prep.state.target_upstream_peers = 1;
-    // The clock is still the dial start, ten seconds short of the lost-dial deadline.
+    // The clock is still the dial start, before the lost-dial deadline.
     prep.state
         .outbound_peers
         .insert(gone, OutboundIntent::Dialing { since: sim_t0(), candidate: PeerCandidate::from(gone) });
