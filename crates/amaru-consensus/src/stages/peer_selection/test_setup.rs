@@ -145,6 +145,7 @@ pub fn register_guards() -> DeserializerGuards {
         amaru_pure_stage::register_data_deserializer::<Vec<std::net::SocketAddr>>().boxed(),
         amaru_pure_stage::register_effect_deserializer::<crate::performance::IsStaticPeerEffect>().boxed(),
         amaru_pure_stage::register_effect_deserializer::<crate::performance::NoteDialEffect>().boxed(),
+        amaru_pure_stage::register_effect_deserializer::<crate::performance::ForgetDialEffect>().boxed(),
         amaru_pure_stage::register_effect_deserializer::<crate::effects::ResolvePeerCandidate>().boxed(),
         amaru_pure_stage::register_data_deserializer::<crate::effects::ResolvePeerCandidateResult>().boxed(),
         amaru_pure_stage::register_effect_deserializer::<crate::performance::QueryAlternativesEffect>().boxed(),
