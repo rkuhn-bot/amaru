@@ -2285,9 +2285,10 @@ fn a_note_dial_while_the_socket_is_inbound_does_not_become_the_dial_source() {
         at,
     );
     peers.record_connection_closed(&socket_key, inbound_id, CloseReason::BearerEnded, observed(2, 0));
-    peers.record_header_announcement(&socket_key, tip(1, 1), None, t(2));
-    assert!(peers.peer_covers_fragment(&socket_key, &[hash(1)]));
-    assert!(!peers.peer_covers_fragment(&host, &[hash(1)]));
+    peers.record_header_announcement(socket_peer, tip(1, 1), None, t(2));
+    assert!(peers.peer_covers_fragment(socket_peer, &[hash(1)]));
+    assert!(peers.scores(&host).header_lag_ewma.is_none());
+    assert_eq!(peers.scores(&socket_key).header_lag_ewma, Some(Duration::ZERO));
 }
 
 #[test]
