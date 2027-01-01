@@ -2334,7 +2334,6 @@ fn an_alternative_address_scores_the_dial_candidate() {
     let host = PeerCandidate::host("relay.example".parse().unwrap(), 3001);
     let head = Peer::for_test(3001);
     let alternative = Peer::for_test(3002);
-    let alternative_key = PeerCandidate::from(alternative);
     let mut peers = PeerPerformance::new();
     peers.note_dial(crate::performance::PeerSource::Static, &host, head, &[alternative], t(0));
     let at = observed(1, 0);
@@ -2352,9 +2351,11 @@ fn an_alternative_address_scores_the_dial_candidate() {
         },
         at,
     );
-    peers.record_header_announcement(&alternative_key, tip(1, 1), None, t(1));
-    assert!(peers.peer_covers_fragment(&host, &[hash(1)]));
-    assert!(!peers.peer_covers_fragment(&alternative_key, &[hash(1)]));
+    peers.record_header_announcement(alternative, tip(1, 1), None, t(1));
+    assert!(peers.peer_covers_fragment(alternative, &[hash(1)]));
+    assert!(!peers.peer_covers_fragment(head, &[hash(1)]));
+    assert_eq!(peers.scores(&host).header_lag_ewma, Some(Duration::ZERO));
+    assert!(peers.scores(&PeerCandidate::from(alternative)).header_lag_ewma.is_none());
 }
 
 #[test]
@@ -2449,8 +2450,8 @@ fn fetch_selection_returns_only_the_socket_that_announced() {
     writer.record(host.clone(), vec![(0, announcer), (0, sibling)]);
     let mut peers = PeerPerformance::new();
     peers.bind_resolutions(reader);
-    peers.note_dial(crate::performance::PeerSource::Static, &host, announcer, t(0));
-    peers.note_dial(crate::performance::PeerSource::Static, &host, sibling, t(0));
+    peers.note_dial(crate::performance::PeerSource::Static, &host, announcer, &[], t(0));
+    peers.note_dial(crate::performance::PeerSource::Static, &host, sibling, &[], t(0));
     let at = observed(1, 0);
     let (announcer_id, sibling_id) = conn_ids();
     peers.record_connection_established(
@@ -2497,8 +2498,8 @@ fn clearing_one_socket_leaves_the_sibling_claim() {
     let first = Peer::for_test(3001);
     let second = Peer::for_test(3002);
     let mut peers = PeerPerformance::new();
-    peers.note_dial(crate::performance::PeerSource::Static, &host, first, t(0));
-    peers.note_dial(crate::performance::PeerSource::Static, &host, second, t(0));
+    peers.note_dial(crate::performance::PeerSource::Static, &host, first, &[], t(0));
+    peers.note_dial(crate::performance::PeerSource::Static, &host, second, &[], t(0));
     peers.record_header_announcement(first, tip(1, 1), None, t(1));
     peers.record_header_announcement(second, tip(1, 1), None, t(2));
 
@@ -2517,7 +2518,7 @@ fn header_and_delivery_scores_land_on_the_dial_candidate() {
     let host = PeerCandidate::host("relay.example".parse().unwrap(), 3001);
     let socket_peer = Peer::for_test(3001);
     let mut peers = PeerPerformance::new();
-    peers.note_dial(crate::performance::PeerSource::Static, &host, socket_peer, t(0));
+    peers.note_dial(crate::performance::PeerSource::Static, &host, socket_peer, &[], t(0));
     let at = observed(1, 0);
     let (id, _) = conn_ids();
     peers.record_connection_established(
