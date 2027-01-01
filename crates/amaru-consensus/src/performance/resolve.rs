@@ -175,6 +175,14 @@ fn record(resources: &Resources, candidate: PeerCandidate, alternatives: Vec<(u1
     installed.writer.record(candidate, alternatives);
 }
 
+/// Record one resolution into the installed table.
+///
+/// An empty list does not clear a previous row.
+#[cfg(any(test, feature = "test-utils"))]
+pub fn record_resolution(resources: &Resources, candidate: PeerCandidate, alternatives: Vec<(u16, Peer)>) {
+    record(resources, candidate, alternatives);
+}
+
 #[cfg(test)]
 mod tests {
     use std::{
