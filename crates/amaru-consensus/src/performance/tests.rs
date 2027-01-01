@@ -2318,9 +2318,10 @@ fn a_moved_static_name_keeps_the_old_bearer_scored_on_that_name() {
         at,
     );
     writer.record(host.clone(), vec![(0, second)]);
-    peers.record_header_announcement(&first_key, tip(1, 1), None, t(2));
-    assert!(peers.peer_covers_fragment(&host, &[hash(1)]));
-    assert!(!peers.peer_covers_fragment(&first_key, &[hash(1)]));
+    peers.record_header_announcement(first, tip(1, 1), None, t(2));
+    assert!(peers.peer_covers_fragment(first, &[hash(1)]));
+    assert!(!peers.peer_covers_fragment(second, &[hash(1)]));
+    assert_eq!(peers.scores(&host).header_lag_ewma, Some(Duration::ZERO));
     peers.record_connection_closed(&first_key, id, CloseReason::BearerEnded, observed(3, 0));
     assert!(peers.share_flags(&host).is_some_and(|flags| flags.ever_connected));
     assert!(peers.share_flags(&first_key).is_none_or(|flags| !flags.ever_connected));
