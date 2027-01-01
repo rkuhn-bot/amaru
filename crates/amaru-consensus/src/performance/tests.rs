@@ -79,11 +79,11 @@ fn intersect_only_covers_need_ending_at_intersect_not_unknown_child() {
     let alice = peer("alice");
     let h1 = tip(1, 1);
 
-    peers.record_intersection(&alice, h1, None, t(1));
+    peers.record_intersection(socket(&alice), h1, None, t(1));
 
-    assert!(peers.peer_covers_fragment(&alice, &[hash(1)]));
-    assert!(!peers.peer_covers_fragment(&alice, &[hash(1), hash(2)]));
-    assert!(!peers.peer_covers_fragment(&alice, &[hash(2)]));
+    assert!(peers.peer_covers_fragment(socket(&alice), &[hash(1)]));
+    assert!(!peers.peer_covers_fragment(socket(&alice), &[hash(1), hash(2)]));
+    assert!(!peers.peer_covers_fragment(socket(&alice), &[hash(2)]));
 }
 
 #[test]
@@ -91,16 +91,16 @@ fn announce_chain_collapses_to_single_tip_and_covers_ancestors() {
     let mut peers = PeerPerformance::new();
     let alice = peer("alice");
 
-    peers.record_header_announcement(&alice, tip(1, 1), None, t(1));
-    peers.record_header_announcement(&alice, tip(2, 2), Some(hash(1)), t(2));
+    peers.record_header_announcement(socket(&alice), tip(1, 1), None, t(1));
+    peers.record_header_announcement(socket(&alice), tip(2, 2), Some(hash(1)), t(2));
 
     let snap = peers.snapshot(&alice).expect("alice present");
     assert_eq!(snap.tips.len(), 1);
     assert_eq!(snap.tips[0].hash, hash(2));
 
-    assert!(peers.peer_covers_fragment(&alice, &[hash(1)]));
-    assert!(peers.peer_covers_fragment(&alice, &[hash(1), hash(2)]));
-    assert!(peers.peer_covers_fragment(&alice, &[hash(2)]));
+    assert!(peers.peer_covers_fragment(socket(&alice), &[hash(1)]));
+    assert!(peers.peer_covers_fragment(socket(&alice), &[hash(1), hash(2)]));
+    assert!(peers.peer_covers_fragment(socket(&alice), &[hash(2)]));
 }
 
 #[test]
@@ -109,8 +109,8 @@ fn duplicate_announcers_both_selected() {
     let alice = peer("alice");
     let bob = peer("bob");
 
-    peers.record_header_announcement(&alice, tip(1, 1), None, t(1));
-    peers.record_header_announcement(&bob, tip(1, 1), None, t(2));
+    peers.record_header_announcement(socket(&alice), tip(1, 1), None, t(1));
+    peers.record_header_announcement(socket(&bob), tip(1, 1), None, t(2));
 
     let set = peers.select_peers_for_fetch(select(vec![hash(1)], 2));
     assert!(!set.weak);
@@ -128,13 +128,13 @@ fn descendant_claim_covers_ancestor_via_parent_walk() {
     let mut peers = PeerPerformance::new();
     let alice = peer("alice");
 
-    peers.record_header_announcement(&alice, tip(1, 1), None, t(1));
-    peers.record_header_announcement(&alice, tip(2, 2), Some(hash(1)), t(2));
-    peers.record_header_announcement(&alice, tip(3, 3), Some(hash(2)), t(3));
+    peers.record_header_announcement(socket(&alice), tip(1, 1), None, t(1));
+    peers.record_header_announcement(socket(&alice), tip(2, 2), Some(hash(1)), t(2));
+    peers.record_header_announcement(socket(&alice), tip(3, 3), Some(hash(2)), t(3));
 
-    assert!(peers.peer_covers_fragment(&alice, &[hash(1)]));
-    assert!(peers.peer_covers_fragment(&alice, &[hash(2)]));
-    assert!(peers.peer_covers_fragment(&alice, &[hash(1), hash(2), hash(3)]));
+    assert!(peers.peer_covers_fragment(socket(&alice), &[hash(1)]));
+    assert!(peers.peer_covers_fragment(socket(&alice), &[hash(2)]));
+    assert!(peers.peer_covers_fragment(socket(&alice), &[hash(1), hash(2), hash(3)]));
 }
 
 #[test]
@@ -145,13 +145,13 @@ fn parent_walk_stops_at_target_height_on_wrong_branch() {
 
     for h in 1u8..=5 {
         let parent = (h > 1).then(|| hash(h - 1));
-        peers.record_header_announcement(&alice, tip(h, h as u64), parent, t(h as u64));
+        peers.record_header_announcement(socket(&alice), tip(h, h as u64), parent, t(h as u64));
     }
-    peers.record_intersection(&bob, tip(30, 3), Some(hash(2)), t(10));
+    peers.record_intersection(socket(&bob), tip(30, 3), Some(hash(2)), t(10));
 
-    assert!(!peers.peer_covers_fragment(&alice, &[hash(30)]));
-    assert!(peers.peer_covers_fragment(&alice, &[hash(5)]));
-    assert!(peers.peer_covers_fragment(&alice, &[hash(2)]));
+    assert!(!peers.peer_covers_fragment(socket(&alice), &[hash(30)]));
+    assert!(peers.peer_covers_fragment(socket(&alice), &[hash(5)]));
+    assert!(peers.peer_covers_fragment(socket(&alice), &[hash(2)]));
 }
 
 #[test]
@@ -159,11 +159,11 @@ fn ancestor_only_claim_does_not_cover_descendant() {
     let mut peers = PeerPerformance::new();
     let alice = peer("alice");
 
-    peers.record_intersection(&alice, tip(1, 1), None, t(1));
+    peers.record_intersection(socket(&alice), tip(1, 1), None, t(1));
 
-    assert!(peers.peer_covers_fragment(&alice, &[hash(1)]));
-    assert!(!peers.peer_covers_fragment(&alice, &[hash(2)]));
-    assert!(!peers.peer_covers_fragment(&alice, &[hash(1), hash(2)]));
+    assert!(peers.peer_covers_fragment(socket(&alice), &[hash(1)]));
+    assert!(!peers.peer_covers_fragment(socket(&alice), &[hash(2)]));
+    assert!(!peers.peer_covers_fragment(socket(&alice), &[hash(1), hash(2)]));
 }
 
 #[test]
@@ -171,10 +171,10 @@ fn intersect_at_tip_of_need_covers_full_fragment_via_index() {
     let mut peers = PeerPerformance::new();
     let alice = peer("alice");
 
-    peers.record_intersection(&alice, tip(3, 3), Some(hash(2)), t(1));
+    peers.record_intersection(socket(&alice), tip(3, 3), Some(hash(2)), t(1));
 
-    assert!(peers.peer_covers_fragment(&alice, &[hash(1), hash(2), hash(3)]));
-    assert!(peers.peer_covers_fragment(&alice, &[hash(3)]));
+    assert!(peers.peer_covers_fragment(socket(&alice), &[hash(1), hash(2), hash(3)]));
+    assert!(peers.peer_covers_fragment(socket(&alice), &[hash(3)]));
 }
 
 #[test]
@@ -182,21 +182,21 @@ fn rollback_drops_fork_tip_and_restores_point() {
     let mut peers = PeerPerformance::new();
     let alice = peer("alice");
 
-    peers.record_header_announcement(&alice, tip(1, 1), None, t(1));
-    peers.record_header_announcement(&alice, tip(2, 2), Some(hash(1)), t(2));
-    peers.record_header_announcement(&alice, tip(10, 3), Some(hash(1)), t(3));
+    peers.record_header_announcement(socket(&alice), tip(1, 1), None, t(1));
+    peers.record_header_announcement(socket(&alice), tip(2, 2), Some(hash(1)), t(2));
+    peers.record_header_announcement(socket(&alice), tip(10, 3), Some(hash(1)), t(3));
 
     let before = peers.snapshot(&alice).expect("alice");
     assert!(!before.tips.is_empty());
 
-    peers.record_rollback(&alice, tip(1, 1), None, t(4));
+    peers.record_rollback(socket(&alice), tip(1, 1), None, t(4));
 
     let after = peers.snapshot(&alice).expect("alice");
     assert!(after.tips.iter().any(|c| c.hash == hash(1)));
     assert!(!after.tips.iter().any(|c| c.hash == hash(2)));
     assert!(!after.tips.iter().any(|c| c.hash == hash(10)));
-    assert!(peers.peer_covers_fragment(&alice, &[hash(1)]));
-    assert!(!peers.peer_covers_fragment(&alice, &[hash(2)]));
+    assert!(peers.peer_covers_fragment(socket(&alice), &[hash(1)]));
+    assert!(!peers.peer_covers_fragment(socket(&alice), &[hash(2)]));
 }
 
 #[test]
@@ -204,8 +204,16 @@ fn prune_removes_old_tips_but_retains_scores() {
     let mut peers = PeerPerformance::new();
     let alice = peer("alice");
 
-    peers.record_header_announcement(&alice, tip(1, 1), None, t(1));
-    peers.record_block_delivery(&alice, hash(1), BlockHeight::from(1), None, t(2), Duration::from_millis(50), 90_000);
+    peers.record_header_announcement(socket(&alice), tip(1, 1), None, t(1));
+    peers.record_block_delivery(
+        socket(&alice),
+        hash(1),
+        BlockHeight::from(1),
+        None,
+        t(2),
+        Duration::from_millis(50),
+        90_000,
+    );
 
     let scores_before = peers.scores(&alice);
     assert!(scores_before.block_response_ewma.is_some());
@@ -215,7 +223,7 @@ fn prune_removes_old_tips_but_retains_scores() {
 
     let snap = peers.snapshot(&alice).expect("alice kept for scores");
     assert!(snap.tips.is_empty());
-    assert!(!peers.peer_covers_fragment(&alice, &[hash(1)]));
+    assert!(!peers.peer_covers_fragment(socket(&alice), &[hash(1)]));
     assert_eq!(peers.scores(&alice).fetch_successes, 1);
     assert!(peers.scores(&alice).block_response_ewma.is_some());
 }
@@ -226,11 +234,19 @@ fn clear_availability_keeps_scores_and_share_flags() {
     let alice = peer("alice");
 
     peers.record_advertisability(&alice, true, t(0));
-    peers.record_header_announcement(&alice, tip(1, 1), None, t(1));
-    peers.record_block_delivery(&alice, hash(1), BlockHeight::from(1), None, t(2), Duration::from_millis(20), 1000);
+    peers.record_header_announcement(socket(&alice), tip(1, 1), None, t(1));
+    peers.record_block_delivery(
+        socket(&alice),
+        hash(1),
+        BlockHeight::from(1),
+        None,
+        t(2),
+        Duration::from_millis(20),
+        1000,
+    );
 
-    peers.clear_availability(&alice);
-    assert!(!peers.peer_covers_fragment(&alice, &[hash(1)]));
+    peers.clear_availability(socket(&alice));
+    assert!(!peers.peer_covers_fragment(socket(&alice), &[hash(1)]));
     assert_eq!(peers.scores(&alice).fetch_successes, 1);
     assert!(peers.direct_claimants(&hash(1)).is_empty());
     assert_eq!(
@@ -247,8 +263,16 @@ fn peer_adversarial_keeps_reputation_stub_clears_claims_and_scores() {
 
     peers.record_advertisability(&alice, true, t(0));
     peers.record_connection_failure(&alice, t(1));
-    peers.record_header_announcement(&alice, tip(1, 1), None, t(2));
-    peers.record_block_delivery(&alice, hash(1), BlockHeight::from(1), None, t(3), Duration::from_millis(20), 1000);
+    peers.record_header_announcement(socket(&alice), tip(1, 1), None, t(2));
+    peers.record_block_delivery(
+        socket(&alice),
+        hash(1),
+        BlockHeight::from(1),
+        None,
+        t(3),
+        Duration::from_millis(20),
+        1000,
+    );
 
     peers.mark_adversarial(&alice, t(4));
 
@@ -766,10 +790,10 @@ fn ranking_prefers_faster_delivery() {
     let slow = peer("slow");
     let partial = peer("partial");
 
-    peers.record_header_announcement(&fast, tip(1, 1), None, t(1));
-    peers.record_header_announcement(&fast, tip(2, 2), Some(hash(1)), t(2));
+    peers.record_header_announcement(socket(&fast), tip(1, 1), None, t(1));
+    peers.record_header_announcement(socket(&fast), tip(2, 2), Some(hash(1)), t(2));
     peers.record_block_delivery(
-        &fast,
+        socket(&fast),
         hash(2),
         BlockHeight::from(2),
         Some(hash(1)),
@@ -778,10 +802,10 @@ fn ranking_prefers_faster_delivery() {
         90_000,
     );
 
-    peers.record_header_announcement(&slow, tip(1, 1), None, t(1));
-    peers.record_header_announcement(&slow, tip(2, 2), Some(hash(1)), t(2));
+    peers.record_header_announcement(socket(&slow), tip(1, 1), None, t(1));
+    peers.record_header_announcement(socket(&slow), tip(2, 2), Some(hash(1)), t(2));
     peers.record_block_delivery(
-        &slow,
+        socket(&slow),
         hash(2),
         BlockHeight::from(2),
         Some(hash(1)),
@@ -790,7 +814,7 @@ fn ranking_prefers_faster_delivery() {
         90_000,
     );
 
-    peers.record_header_announcement(&partial, tip(1, 1), None, t(1));
+    peers.record_header_announcement(socket(&partial), tip(1, 1), None, t(1));
 
     let set = peers.select_peers_for_fetch(select(vec![hash(1), hash(2)], 3));
     assert!(!set.weak);
@@ -804,9 +828,9 @@ fn prefix_only_peer_not_selected_for_range() {
     let prefix = peer("prefix");
     let full = peer("full");
 
-    peers.record_header_announcement(&prefix, tip(1, 1), None, t(1));
-    peers.record_header_announcement(&full, tip(1, 1), None, t(1));
-    peers.record_header_announcement(&full, tip(2, 2), Some(hash(1)), t(2));
+    peers.record_header_announcement(socket(&prefix), tip(1, 1), None, t(1));
+    peers.record_header_announcement(socket(&full), tip(1, 1), None, t(1));
+    peers.record_header_announcement(socket(&full), tip(2, 2), Some(hash(1)), t(2));
 
     let set = peers.select_peers_for_fetch(select(vec![hash(1), hash(2)], 5));
     assert_eq!(set.peers, vec![socket(&full)]);
@@ -829,7 +853,7 @@ fn after_intersect_selection_becomes_non_empty() {
     let empty = peers.select_peers_for_fetch(select(vec![hash(5)], 5));
     assert!(empty.weak);
 
-    peers.record_intersection(&alice, tip(5, 5), Some(hash(4)), t(1));
+    peers.record_intersection(socket(&alice), tip(5, 5), Some(hash(4)), t(1));
 
     let set = peers.select_peers_for_fetch(select(vec![hash(5)], 5));
     assert!(!set.weak);
@@ -842,20 +866,20 @@ fn later_announcer_is_selected_when_the_first_is_excluded() {
     let alice = peer("alice");
     let bob = peer("bob");
 
-    peers.record_header_announcement(&alice, tip(1, 1), None, t(1));
+    peers.record_header_announcement(socket(&alice), tip(1, 1), None, t(1));
     let first = peers.select_peers_for_fetch(select(vec![hash(1)], 3));
     assert!(!first.weak);
     assert_eq!(first.peers, vec![socket(&alice)]);
 
-    peers.record_header_announcement(&bob, tip(1, 1), None, t(2));
+    peers.record_header_announcement(socket(&bob), tip(1, 1), None, t(2));
     let mut again = select(vec![hash(1)], 3);
-    again.exclude = vec![alice.clone()];
+    again.exclude = vec![socket(&alice)];
     let second = peers.select_peers_for_fetch(again);
     assert!(!second.weak);
     assert_eq!(second.peers, vec![socket(&bob)]);
 
     let mut nobody = select(vec![hash(1)], 3);
-    nobody.exclude = vec![alice.clone(), bob.clone()];
+    nobody.exclude = vec![socket(&alice), socket(&bob)];
     let third = peers.select_peers_for_fetch(nobody);
     assert!(third.weak);
     assert!(third.peers.is_empty());
@@ -866,7 +890,7 @@ fn max_peers_bounds_selection() {
     let mut peers = PeerPerformance::new();
     for i in 0..10u8 {
         let p = peer(&format!("p{i}"));
-        peers.record_header_announcement(&p, tip(1, 1), None, t(1));
+        peers.record_header_announcement(socket(&p), tip(1, 1), None, t(1));
     }
     let set = peers.select_peers_for_fetch(select(vec![hash(1)], 3));
     assert_eq!(set.peers.len(), 3);
@@ -879,10 +903,18 @@ fn churn_ranks_unreliable_peers_first() {
     let good = peer("good");
     let bad = peer("bad");
 
-    peers.record_header_announcement(&good, tip(1, 1), None, t(1));
-    peers.record_block_delivery(&good, hash(1), BlockHeight::from(1), None, t(2), Duration::from_millis(10), 1000);
+    peers.record_header_announcement(socket(&good), tip(1, 1), None, t(1));
+    peers.record_block_delivery(
+        socket(&good),
+        hash(1),
+        BlockHeight::from(1),
+        None,
+        t(2),
+        Duration::from_millis(10),
+        1000,
+    );
 
-    peers.record_header_announcement(&bad, tip(1, 1), None, t(1));
+    peers.record_header_announcement(socket(&bad), tip(1, 1), None, t(1));
     peers.record_fetch_failure(std::slice::from_ref(&bad), t(3));
     peers.record_fetch_failure(std::slice::from_ref(&bad), t(4));
 
@@ -896,8 +928,16 @@ fn claim_kind_strength_prefers_delivery_over_intersection() {
     let mut peers = PeerPerformance::new();
     let alice = peer("alice");
 
-    peers.record_intersection(&alice, tip(1, 1), None, t(1));
-    peers.record_block_delivery(&alice, hash(1), BlockHeight::from(1), None, t(2), Duration::from_millis(5), 100);
+    peers.record_intersection(socket(&alice), tip(1, 1), None, t(1));
+    peers.record_block_delivery(
+        socket(&alice),
+        hash(1),
+        BlockHeight::from(1),
+        None,
+        t(2),
+        Duration::from_millis(5),
+        100,
+    );
 
     let claimants = peers.direct_claimants(&hash(1));
     assert_eq!(claimants.len(), 1);
@@ -910,8 +950,8 @@ fn header_lag_records_zero_for_first_announcer_and_delay_for_late() {
     let alice = peer("alice");
     let bob = peer("bob");
 
-    peers.record_header_announcement(&alice, tip(1, 1), None, t(1));
-    peers.record_header_announcement(&bob, tip(1, 1), None, t(3));
+    peers.record_header_announcement(socket(&alice), tip(1, 1), None, t(1));
+    peers.record_header_announcement(socket(&bob), tip(1, 1), None, t(3));
 
     assert_eq!(peers.scores(&alice).header_lag_ewma, Some(Duration::ZERO));
     assert_eq!(peers.scores(&bob).header_lag_ewma, Some(Duration::from_secs(2)));
@@ -927,11 +967,11 @@ fn header_received_and_peer_claim_are_independent_maps() {
     let mut headers = HeaderPerformance::new();
     let alice = peer("alice");
 
-    peers.record_header_announcement(&alice, tip(1, 1), None, t(1));
+    peers.record_header_announcement(socket(&alice), tip(1, 1), None, t(1));
     headers.apply_header_received(&alice, tip(1, 1), t(1), 1_000, Duration::ZERO, false);
 
     assert_eq!(headers.lifecycle_count(), 1);
-    assert!(peers.peer_covers_fragment(&alice, &[hash(1)]));
+    assert!(peers.peer_covers_fragment(socket(&alice), &[hash(1)]));
     assert_eq!(peers.first_announced_at(&hash(1)).map(|(p, _)| p), Some(socket(&alice)));
 }
 
@@ -1423,7 +1463,7 @@ fn established_connection_is_stored_and_marks_ever_connected() {
 fn last_close_clears_claims_and_keeps_reputation() {
     let mut peers = PeerPerformance::new();
     let alice = peer("alice");
-    peers.record_intersection(&alice, tip(1, 1), None, t(1));
+    peers.record_intersection(socket(&alice), tip(1, 1), None, t(1));
     let at = observed(4, 9);
     let (id_a, id_b) = conn_ids();
     peers.record_connection_established(connection_record(&alice, id_a, at, true), at);
@@ -1451,7 +1491,7 @@ fn close_for_unknown_connection_or_other_peer_changes_nothing() {
     let mut peers = PeerPerformance::new();
     let alice = peer("alice");
     let bob = peer("bob");
-    peers.record_intersection(&alice, tip(1, 1), None, t(1));
+    peers.record_intersection(socket(&alice), tip(1, 1), None, t(1));
     let at = observed(1, 0);
     let (id_a, id_b) = conn_ids();
     peers.record_connection_established(connection_record(&alice, id_a, at, true), at);
@@ -1664,8 +1704,8 @@ fn observations_do_not_change_fetch_or_share_replies() {
     let mut peers = PeerPerformance::new();
     let alice = peer("alice");
     let bob = peer("bob");
-    peers.record_header_announcement(&alice, tip(1, 1), None, t(1));
-    peers.record_header_announcement(&bob, tip(1, 1), None, t(1));
+    peers.record_header_announcement(socket(&alice), tip(1, 1), None, t(1));
+    peers.record_header_announcement(socket(&bob), tip(1, 1), None, t(1));
     let fetch_before = peers.select_peers_for_fetch(select(vec![hash(1)], 2));
     assert_eq!(fetch_before.peers.len(), 2);
     // The peer fetch currently prefers gets the slow sample. Reading RTT would reorder.
@@ -1674,8 +1714,8 @@ fn observations_do_not_change_fetch_or_share_replies() {
     assert_eq!(peers.select_peers_for_fetch(select(vec![hash(1)], 2)), fetch_before);
 
     let mut churn_peers = PeerPerformance::new();
-    churn_peers.record_header_announcement(&alice, tip(1, 1), None, t(1));
-    churn_peers.record_header_announcement(&bob, tip(1, 1), None, t(1));
+    churn_peers.record_header_announcement(socket(&alice), tip(1, 1), None, t(1));
+    churn_peers.record_header_announcement(socket(&bob), tip(1, 1), None, t(1));
     let churn_before: Vec<_> =
         churn_peers.rank_peers_for_churn(&[alice.clone(), bob.clone()], t(2)).into_iter().map(|row| row.peer).collect();
     assert_eq!(churn_before.len(), 2);
@@ -2143,9 +2183,10 @@ fn an_inbound_observation_stays_on_the_socket_when_the_same_address_was_dialled(
         },
         at,
     );
-    peers.record_header_announcement(&socket_key, tip(1, 1), None, t(1));
-    assert!(peers.peer_covers_fragment(&socket_key, &[hash(1)]));
-    assert!(!peers.peer_covers_fragment(&host, &[hash(1)]));
+    peers.record_header_announcement(socket(&socket_key), tip(1, 1), None, t(1));
+    assert!(peers.peer_covers_fragment(socket_peer, &[hash(1)]));
+    assert_eq!(peers.scores(&socket_key).header_lag_ewma, Some(Duration::ZERO));
+    assert!(peers.scores(&host).header_lag_ewma.is_none());
 }
 
 #[test]
@@ -2175,10 +2216,11 @@ fn an_outbound_observation_scores_the_dial_candidate_and_not_an_alias() {
         },
         at,
     );
-    peers.record_header_announcement(&socket_key, tip(1, 1), None, t(1));
-    assert!(peers.peer_covers_fragment(&host, &[hash(1)]));
-    assert!(!peers.peer_covers_fragment(&alias, &[hash(1)]));
-    assert!(!peers.peer_covers_fragment(&socket_key, &[hash(1)]));
+    peers.record_header_announcement(socket_peer, tip(1, 1), None, t(1));
+    assert!(peers.peer_covers_fragment(socket_peer, &[hash(1)]));
+    assert_eq!(peers.scores(&host).header_lag_ewma, Some(Duration::ZERO));
+    assert!(peers.scores(&alias).header_lag_ewma.is_none());
+    assert!(peers.scores(&socket_key).header_lag_ewma.is_none());
 }
 
 #[test]
@@ -2246,4 +2288,116 @@ fn a_share_reply_requires_a_successful_handshake_that_allows_sharing() {
 
     let reply = peers.select_share_peers(&asker, 10, t(2));
     assert_eq!(reply, vec![SocketAddr::from(allowed)]);
+}
+
+#[test]
+fn fetch_selection_returns_only_the_socket_that_announced() {
+    let host = PeerCandidate::host("relay.example".parse().unwrap(), 3001);
+    let announcer = Peer::for_test(3001);
+    let sibling = Peer::for_test(3002);
+    let (writer, reader) = PeerResolutions::new();
+    writer.record(host.clone(), vec![(0, announcer), (0, sibling)]);
+    let mut peers = PeerPerformance::new();
+    peers.bind_resolutions(reader);
+    peers.note_dial(crate::performance::PeerSource::Static, &host, announcer, t(0));
+    peers.note_dial(crate::performance::PeerSource::Static, &host, sibling, t(0));
+    let at = observed(1, 0);
+    let (announcer_id, sibling_id) = conn_ids();
+    peers.record_connection_established(
+        ConnectionRecord {
+            peer: announcer,
+            conn_id: announcer_id,
+            direction: ConnectionDirection::Outbound,
+            full_duplex: false,
+            advertisable: true,
+            local_use: MiniProtocolUse::None,
+            remote_initiators: RemoteInitiators::default(),
+            established_at: at,
+        },
+        at,
+    );
+    peers.record_connection_established(
+        ConnectionRecord {
+            peer: sibling,
+            conn_id: sibling_id,
+            direction: ConnectionDirection::Outbound,
+            full_duplex: false,
+            advertisable: true,
+            local_use: MiniProtocolUse::None,
+            remote_initiators: RemoteInitiators::default(),
+            established_at: at,
+        },
+        at,
+    );
+
+    peers.record_header_announcement(announcer, tip(1, 1), None, t(1));
+
+    let set = peers.select_peers_for_fetch(select(vec![hash(1)], 2));
+    assert!(!set.weak);
+    assert_eq!(set.peers, vec![announcer]);
+    assert!(peers.peer_covers_fragment(announcer, &[hash(1)]));
+    assert!(!peers.peer_covers_fragment(sibling, &[hash(1)]));
+    assert_eq!(peers.first_announced_at(&hash(1)).map(|(peer, _)| peer), Some(announcer));
+    assert_eq!(peers.direct_claimants(&hash(1)), vec![(announcer, t(1), ClaimKind::HeaderAnnouncement)]);
+}
+
+#[test]
+fn clearing_one_socket_leaves_the_sibling_claim() {
+    let host = PeerCandidate::host("relay.example".parse().unwrap(), 3001);
+    let first = Peer::for_test(3001);
+    let second = Peer::for_test(3002);
+    let mut peers = PeerPerformance::new();
+    peers.note_dial(crate::performance::PeerSource::Static, &host, first, t(0));
+    peers.note_dial(crate::performance::PeerSource::Static, &host, second, t(0));
+    peers.record_header_announcement(first, tip(1, 1), None, t(1));
+    peers.record_header_announcement(second, tip(1, 1), None, t(2));
+
+    peers.clear_availability(first);
+
+    assert!(!peers.peer_covers_fragment(first, &[hash(1)]));
+    assert!(peers.peer_covers_fragment(second, &[hash(1)]));
+    assert_eq!(peers.direct_claimants(&hash(1)), vec![(second, t(2), ClaimKind::HeaderAnnouncement)]);
+    assert!(peers.scores(&host).header_lag_ewma.is_some());
+    assert!(peers.scores(&PeerCandidate::from(first)).header_lag_ewma.is_none());
+    assert!(peers.scores(&PeerCandidate::from(second)).header_lag_ewma.is_none());
+}
+
+#[test]
+fn header_and_delivery_scores_land_on_the_dial_candidate() {
+    let host = PeerCandidate::host("relay.example".parse().unwrap(), 3001);
+    let socket_peer = Peer::for_test(3001);
+    let mut peers = PeerPerformance::new();
+    peers.note_dial(crate::performance::PeerSource::Static, &host, socket_peer, t(0));
+    let at = observed(1, 0);
+    let (id, _) = conn_ids();
+    peers.record_connection_established(
+        ConnectionRecord {
+            peer: socket_peer,
+            conn_id: id,
+            direction: ConnectionDirection::Outbound,
+            full_duplex: false,
+            advertisable: true,
+            local_use: MiniProtocolUse::None,
+            remote_initiators: RemoteInitiators::default(),
+            established_at: at,
+        },
+        at,
+    );
+
+    peers.record_header_announcement(socket_peer, tip(1, 1), None, t(1));
+    peers.record_block_delivery(
+        socket_peer,
+        hash(1),
+        BlockHeight::from(1),
+        None,
+        t(2),
+        Duration::from_millis(20),
+        1000,
+    );
+
+    assert_eq!(peers.scores(&host).header_lag_ewma, Some(Duration::ZERO));
+    assert_eq!(peers.scores(&host).fetch_successes, 1);
+    assert!(peers.scores(&PeerCandidate::from(socket_peer)).header_lag_ewma.is_none());
+    assert_eq!(peers.scores(&PeerCandidate::from(socket_peer)).fetch_successes, 0);
+    assert!(peers.peer_covers_fragment(socket_peer, &[hash(1)]));
 }

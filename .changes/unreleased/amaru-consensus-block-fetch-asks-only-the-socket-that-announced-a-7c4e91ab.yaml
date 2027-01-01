@@ -1,0 +1,4 @@
+kind: Fixed
+body: Block fetch asks only the socket that announced a header. A second socket of the same name is not treated as having that block, and closing one socket leaves the other socket's announcements in place.
+custom:
+    Area: amaru-consensus

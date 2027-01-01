@@ -130,12 +130,9 @@ impl PeerPerformance {
         self.connections.remove(&conn_id);
         self.last_close.insert(socket, CloseRecord { conn_id, reason, at, uninteresting });
         self.note_activity(&candidate, instant_of(at));
-        let still_live = self
-            .connections
-            .values()
-            .any(|live| self.attribute_peer(live.record.peer, Some(live.record.conn_id)) == candidate);
+        let still_live = self.connections.values().any(|live| live.record.peer == socket);
         if !still_live {
-            self.clear_availability(&candidate);
+            self.clear_availability(socket);
         }
         self.drop_uninteresting_if_bearer_gone(socket);
         self.forget_dial_if_idle(socket);

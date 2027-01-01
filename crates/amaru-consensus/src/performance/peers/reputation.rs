@@ -109,12 +109,11 @@ impl PeerPerformance {
     /// separate operation.
     pub fn mark_adversarial(&mut self, peer: &PeerCandidate, at: Instant) {
         let peer = &self.observation_candidate(peer);
-        self.clear_peer_claims(peer);
+        self.clear_claims_attributed_to(peer);
         self.share_requests.remove(peer);
         let half_life = self.half_life_for(peer);
         {
             let state = self.peers.entry(peer.clone()).or_default();
-            state.tips.clear();
             state.scores = PeerScores::default();
             state.adversarial = true;
             state.stub_until = Some(at + BAN_STUB_GRACE);

@@ -12,18 +12,14 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-//! Per-peer row: tips, scores, share flags, and connection malus.
+//! Per-candidate row: scores, share flags, and connection malus.
 
-use std::collections::BTreeMap;
-
-use amaru_kernel::HeaderHash;
 use amaru_pure_stage::Instant;
 
-use super::{claims::ClaimMeta, quality::PeerScores, reputation::PeerShareFlags};
+use super::{quality::PeerScores, reputation::PeerShareFlags};
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 pub(super) struct PeerState {
-    pub(super) tips: BTreeMap<HeaderHash, ClaimMeta>,
     pub(super) scores: PeerScores,
     /// Sticky once a successful handshake is observed; not set by connection-failure upserts.
     pub(super) ever_connected: bool,

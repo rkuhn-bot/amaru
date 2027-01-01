@@ -69,9 +69,11 @@ pub(super) struct SocketShare {
 pub struct PeerPerformance {
     /// header tree link edges
     parents: BTreeMap<HeaderHash, ParentInfo>,
-    /// announcements and deliveries by peer, per hash
-    direct: BTreeMap<HeaderHash, BTreeMap<PeerCandidate, ClaimMeta>>,
-    /// announcements by peer, with EWMA scores and tip claims
+    /// announcements and deliveries by socket, per hash
+    direct: BTreeMap<HeaderHash, BTreeMap<Peer, ClaimMeta>>,
+    /// tip claims of the socket that announced or delivered them
+    tips: BTreeMap<Peer, BTreeMap<HeaderHash, ClaimMeta>>,
+    /// scores, share flags, and connection malus, keyed by the attributed candidate
     peers: BTreeMap<PeerCandidate, PeerState>,
     /// Admin mix formula (floors, weights, per-source malus half-lives).
     peer_mix: PeerMix,
@@ -114,8 +116,8 @@ pub struct PeerPerformance {
     shared_order: BTreeSet<(Instant, PeerCandidate)>,
     /// Exclusive lower bound of the next shared-candidate scan.
     shared_cursor: Option<(Instant, PeerCandidate)>,
-    /// Hashes each peer claims, so dropping one peer does not scan every hash.
-    claim_index: BTreeMap<PeerCandidate, BTreeSet<HeaderHash>>,
+    /// Hashes each socket claims, so dropping one socket does not scan every hash.
+    claim_index: BTreeMap<Peer, BTreeSet<HeaderHash>>,
     /// Advances when a lifecycle write, a ledger-candidate replacement, a share ingest that adds
     /// candidates, or an intersection-not-found mark changes what selection reads.
     generation: u64,

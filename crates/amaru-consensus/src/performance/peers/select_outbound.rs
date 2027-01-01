@@ -212,7 +212,8 @@ impl PeerPerformance {
         // Fresh / unknown to Performance: no successful handshake yet and no scores
         // or tip activity. Failure-only stubs set `last_change` (and malus) so they
         // do not receive the never-connected exploration bonus.
-        let never_connected = !state.ever_connected && state.scores.last_change.is_none() && state.tips.is_empty();
+        let never_connected =
+            !state.ever_connected && state.scores.last_change.is_none() && !self.candidate_has_tips(candidate);
         OutboundScoreInput::Observed {
             scores: state.scores.clone(),
             malus: state.malus,

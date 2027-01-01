@@ -27,9 +27,7 @@
 use std::net::SocketAddr;
 use std::{collections::BTreeSet, time::Duration};
 
-#[cfg(test)]
-use amaru_kernel::Peer;
-use amaru_kernel::PeerCandidate;
+use amaru_kernel::{Peer, PeerCandidate};
 use amaru_pure_stage::Instant;
 
 use super::{PeerPerformance, record::PeerState};
@@ -116,17 +114,15 @@ impl PeerPerformance {
         self.shared_order.insert((at, candidate));
     }
 
-    pub(super) fn clear_peer_claims(&mut self, peer: &PeerCandidate) {
-        if let Some(state) = self.peers.get_mut(peer) {
-            state.tips.clear();
-        }
-        let Some(hashes) = self.claim_index.remove(peer) else {
+    pub(super) fn clear_peer_claims(&mut self, peer: Peer) {
+        self.tips.remove(&peer);
+        let Some(hashes) = self.claim_index.remove(&peer) else {
             return;
         };
         for hash in hashes {
             let remove_hash = match self.direct.get_mut(&hash) {
                 Some(claimants) => {
-                    claimants.remove(peer);
+                    claimants.remove(&peer);
                     claimants.is_empty()
                 }
                 None => false,
@@ -313,7 +309,7 @@ impl PeerPerformance {
     }
 
     fn forget_peer(&mut self, peer: &PeerCandidate) {
-        self.clear_peer_claims(peer);
+        self.clear_claims_attributed_to(peer);
         self.peers.remove(peer);
         self.share_requests.remove(peer);
         if let Some(socket) = peer.as_peer() {
@@ -486,7 +482,7 @@ mod tests {
         let mut peers = PeerPerformance::new();
         let who = Peer::for_test(1);
         let (protected_peers, protected_candidates) = empty();
-        peers.record_header_announcement(&PeerCandidate::from(who), tip(1, 1), None, t(1_000));
+        peers.record_header_announcement(who, tip(1, 1), None, t(1_000));
         peers.record_share_request_served(&PeerCandidate::from(who), 4, observed(1_000));
         let generation = peers.generation();
 
