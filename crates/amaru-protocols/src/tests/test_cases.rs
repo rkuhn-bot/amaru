@@ -116,7 +116,7 @@ async fn test_connect_initiator_reconnection() -> anyhow::Result<()> {
     tokio::time::sleep(Duration::from_millis(500)).await;
     let (responder, responder_done) = start_responder_at(addr).await?;
     let peer = Peer::try_from(addr).expect("test listen address is a peer");
-    initiator_sender.send(DialerMsg::Dial(peer)).await.unwrap();
+    initiator_sender.send(DialerMsg::Dial { id: dialer::DialId::new(1), peer }).await.unwrap();
     wait_for_termination(responder_done, initiator_done).await?;
     check_state(initiator, responder)?;
 
@@ -151,7 +151,7 @@ async fn test_connect_initiator_reconnection_on_responder_restart() -> anyhow::R
     let responder_configuration = Configuration::responder().with_addr(addr);
     let (responder, _, responder_done) = start_responder_with_configuration(responder_configuration).await?;
     let peer = Peer::try_from(addr).expect("test listen address is a peer");
-    initiator_sender.send(DialerMsg::Dial(peer)).await.unwrap();
+    initiator_sender.send(DialerMsg::Dial { id: dialer::DialId::new(1), peer }).await.unwrap();
 
     // Both the initiator and the responder should eventually terminate with the same state
     tracing::info!("wait for termination");
@@ -416,8 +416,10 @@ async fn start_initiator_with_configuration(
     let manager_ref = initiator_stage.sender();
     let initiator_stage = initiator_network.wire_up(initiator_stage, initiator_manager);
     let dialer_stage = initiator_network.stage("dialer", dialer::stage);
-    let dialer_stage =
-        initiator_network.wire_up(dialer_stage, dialer::Dialer::new(dialer::DEFAULT_CONNECTION_TIMEOUT, manager_ref));
+    let dialer_stage = initiator_network.wire_up(
+        dialer_stage,
+        dialer::Dialer::new(dialer::DEFAULT_CONNECTION_TIMEOUT, manager_ref, amaru_pure_stage::StageRef::blackhole()),
+    );
     let manager_sender = initiator_network.input(initiator_stage);
     let dialer_sender = initiator_network.input(dialer_stage);
 
@@ -427,7 +429,7 @@ async fn start_initiator_with_configuration(
 
     tracing::info!("Start the initiator");
     let running_initiator = initiator_network.run(Handle::current());
-    dialer_sender.send(DialerMsg::Dial(peer)).await.unwrap();
+    dialer_sender.send(DialerMsg::Dial { id: dialer::DialId::new(1), peer }).await.unwrap();
 
     Ok((running_initiator, notify, manager_sender, dialer_sender, tracking))
 }
