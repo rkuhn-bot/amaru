@@ -2352,9 +2352,10 @@ fn forgetting_a_dropped_dial_leaves_the_socket_unattributed() {
         },
         at,
     );
-    peers.record_header_announcement(&socket_key, tip(1, 1), None, t(1));
-    assert!(peers.peer_covers_fragment(&socket_key, &[hash(1)]));
-    assert!(!peers.peer_covers_fragment(&host, &[hash(1)]));
+    peers.record_header_announcement(socket_peer, tip(1, 1), None, t(1));
+    assert!(peers.peer_covers_fragment(socket_peer, &[hash(1)]));
+    assert_eq!(peers.scores(&socket_key).header_lag_ewma, Some(Duration::ZERO));
+    assert!(peers.scores(&host).header_lag_ewma.is_none());
 }
 
 #[test]
